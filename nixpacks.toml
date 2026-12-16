@@ -1,0 +1,14 @@
+[phases.setup]
+aptPkgs = ["ffmpeg", "aria2", "unzip", "wget", "ca-certificates", "curl"]
+
+[phases.install]
+cmds = [
+  "pip install -r requirements.txt",
+  "wget -q https://github.com/nilaoda/N_m3u8DL-RE/releases/download/v0.3.0-beta/N_m3u8DL-RE_v0.3.0-beta_linux-x64_20241203.tar.gz -O /tmp/nm3u8.tar.gz",
+  "tar -xzf /tmp/nm3u8.tar.gz -C /usr/local/bin/",
+  "chmod +x /usr/local/bin/N_m3u8DL-RE",
+  "which N_m3u8DL-RE && which yt-dlp && which ffmpeg"
+]
+
+[start]
+cmd = "python main.py"
