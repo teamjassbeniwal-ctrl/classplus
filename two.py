@@ -1,4 +1,4 @@
-# two.py - Classplus full working version (root content first)
+# two.py - Classplus full working version
 import asyncio
 import json
 import logging
@@ -16,6 +16,7 @@ from video_utils import download_video, download_file, upload_to_telegram
 logger = logging.getLogger(__name__)
 SEMAPHORE = asyncio.Semaphore(15)
 DEFAULT_API = "https://api.classplusapp.com"
+MAX_UPLOAD_MB = 100   # 100 MB se bada file skip
 
 
 class ProcessCancelledException(Exception):
@@ -110,7 +111,6 @@ async def api_call(session, url, headers=None, data=None, method="GET"):
 
 
 async def get_signed_video_url(session, headers, content_hash_id):
-    """contentHashId → jw-signed-url → playable .m3u8 URL"""
     if not content_hash_id:
         return None
     enc = urllib.parse.quote(content_hash_id, safe="")
@@ -122,7 +122,6 @@ async def get_signed_video_url(session, headers, content_hash_id):
 
 
 async def fetch_folder_content(session, headers, course_id, folder_id):
-    """folderId ke andar ka content lo."""
     url = (f"{DEFAULT_API}/v2/course/content/get"
            f"?courseId={course_id}&folderId={folder_id}&storeContentEvent=false")
     r = await api_call(session, url, headers=headers)
@@ -139,7 +138,6 @@ async def fetch_folder_content(session, headers, course_id, folder_id):
 
 
 async def fetch_root_content(session, headers, course_id):
-    """Root content lo (bina folderId ke)."""
     url = (f"{DEFAULT_API}/v2/course/content/get"
            f"?courseId={course_id}&storeContentEvent=false")
     r = await api_call(session, url, headers=headers)
@@ -155,24 +153,7 @@ async def fetch_root_content(session, headers, course_id):
     return []
 
 
-async def fetch_course_tabs(session, headers, course_id):
-    """courseTabList se tabs lo (fallback)."""
-    url = f"{DEFAULT_API}/v2/course/courseTabList/{course_id}"
-    r = await api_call(session, url, headers=headers)
-    if not r:
-        return []
-    data = r.get("data")
-    if isinstance(data, list):
-        return data
-    if isinstance(data, dict):
-        for k in ("tabs", "courseTabs", "list", "items", "courseContent"):
-            if isinstance(data.get(k), list):
-                return data[k]
-    return []
-
-
 async def walk_content(session, headers, course_id, items, prefix, all_items):
-    """Content walk — folders ke andar bhi jao."""
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -180,7 +161,6 @@ async def walk_content(session, headers, course_id, items, prefix, all_items):
         title = (prefix + " - " if prefix else "") + name
         ct = item.get("contentType")
 
-        # Folder (1) → recursive
         if ct == 1:
             folder_id = item.get("id")
             if folder_id:
@@ -190,7 +170,6 @@ async def walk_content(session, headers, course_id, items, prefix, all_items):
                 await walk_content(
                     session, headers, course_id, sub, title, all_items)
 
-        # Video (2)
         elif ct == 2:
             if item.get("drmProtected") == 1:
                 logger.warning(f"DRM video skipped: {title}")
@@ -202,24 +181,20 @@ async def walk_content(session, headers, course_id, items, prefix, all_items):
                 if signed:
                     all_items.append((title, signed, "video"))
                     continue
-                logger.warning(f"No signed URL for: {title}")
-            else:
-                logger.warning(f"No contentHashId for: {title}")
+            logger.warning(f"No signed URL: {title}")
 
-        # PDF (3)
         elif ct == 3:
             pdf_url = item.get("url")
             if pdf_url and pdf_url.startswith("http"):
                 all_items.append((title, pdf_url, "pdf"))
 
-        # Test (4) → skip
         elif ct == 4:
             continue
 
 
 async def download_and_send(bot, m, editable, items, user_id, start_time):
     total = len(items)
-    ok = fail = 0
+    ok = fail = skipped = 0
     tmp = f"downloads/cp_{user_id}_{int(time.time())}"
     os.makedirs(tmp, exist_ok=True)
     try:
@@ -233,6 +208,15 @@ async def download_and_send(bot, m, editable, items, user_id, start_time):
                 local = await download_file(url, tmp, safe + ".pdf")
             if not local:
                 fail += 1
+                continue
+            size_mb = os.path.getsize(local) / (1024 * 1024)
+            if size_mb > MAX_UPLOAD_MB:
+                logger.warning(f"Skipping {size_mb:.0f}MB: {title}")
+                skipped += 1
+                try:
+                    os.remove(local)
+                except Exception:
+                    pass
                 continue
             try:
                 await editable.edit(f"⬆️ **Uploading {idx}/{total}**\n📄 `{safe}`")
@@ -250,8 +234,10 @@ async def download_and_send(bot, m, editable, items, user_id, start_time):
                 pass
         try:
             await editable.edit(
-                f"✅ **Complete!**\n\n📤 Sent: `{ok}`\n"
+                f"✅ **Complete!**\n\n"
+                f"📤 Sent: `{ok}`\n"
                 f"❌ Failed: `{fail}`\n"
+                f"⏭️ Skipped: `{skipped}` (>{MAX_UPLOAD_MB}MB)\n"
                 f"⏱️ `{fmt_time(time.time() - start_time)}`"
             )
         except Exception:
@@ -265,7 +251,6 @@ async def process_cpwp(bot, m, user_id):
     try:
         async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=120)) as session:
-
             token = await prompt(
                 bot, m, editable,
                 "**Paste your Classplus `x-access-token`**\n\n"
@@ -292,8 +277,6 @@ async def process_cpwp(bot, m, user_id):
                          0, 1, start_time, "Fetching root content...")
 
             all_items = []
-
-            # STEP 1: Root content try karo
             root = await fetch_root_content(session, headers, course_id)
             if root:
                 logger.info(f"Root content: {len(root)} items")
@@ -303,40 +286,10 @@ async def process_cpwp(bot, m, user_id):
                 await walk_content(
                     session, headers, course_id, root, "", all_items)
 
-            # STEP 2: Agar root se kuch nahi mila, tabs try karo
-            if not all_items:
-                logger.info("Root empty, trying courseTabList...")
-                tabs = await fetch_course_tabs(session, headers, course_id)
-                if tabs:
-                    logger.info(f"Tabs: {len(tabs)} items")
-                    await status(editable, f"Extracting `{course_id}`",
-                                 1, len(tabs), start_time,
-                                 f"Scanning {len(tabs)} tabs...")
-                    for idx, tab in enumerate(tabs, 1):
-                        tab_name = (tab.get("name") or tab.get("title")
-                                    or f"Tab_{idx}")
-                        await status(editable, f"Extracting `{course_id}`",
-                                     idx, len(tabs), start_time,
-                                     f"📂 `{tab_name}`")
-                        folder_id = (tab.get("id") or tab.get("folderId")
-                                     or tab.get("folder_id"))
-                        if folder_id:
-                            sub = await fetch_folder_content(
-                                session, headers, course_id, folder_id)
-                            await walk_content(
-                                session, headers, course_id, sub,
-                                tab_name, all_items)
-                        else:
-                            await walk_content(
-                                session, headers, course_id, [tab],
-                                tab_name, all_items)
-
             if not all_items:
                 await editable.edit(
-                    "**No content found ❌**\n\n"
-                    "Root content + tabs dono empty.\n\n"
-                    "<blockquote>DevTools me `content/get?courseId=872509` "
-                    "ka response check karo</blockquote>"
+                    "**No content found ❌**\n"
+                    "Course empty ya token expired."
                 )
                 return
 
@@ -370,7 +323,6 @@ async def process_cpwp(bot, m, user_id):
                     await editable.delete()
                 except Exception:
                     pass
-
     except ProcessCancelledException:
         pass
     except Exception as e:
