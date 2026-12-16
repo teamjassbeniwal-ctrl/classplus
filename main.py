@@ -3,7 +3,7 @@ import os
 import threading
 from pyrogram import Client, filters
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
-from pyromod import listen  # noqa: F401  (pyromod patches must be imported once)
+from pyromod import listen  # noqa: F401
 
 from config import api_id, api_hash, bot_token
 from one import register_pwwp_handlers
@@ -14,7 +14,6 @@ logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s - %(levelname)s - %(message)s")
 
 
-# --- WEB HEALTH CHECK SERVER ---
 def run_web():
     port = int(os.environ.get("PORT", 8080))
     try:
@@ -37,9 +36,15 @@ def run_web():
 threading.Thread(target=run_web, daemon=True).start()
 
 
-# --- BOT CLIENT (module level — pyromod + pyrogram ke liye zaroori) ---
-bot = Client("techvjbot", api_id=api_id, api_hash=api_hash,
-             bot_token=bot_token)
+bot = Client(
+    "techvjbot",
+    api_id=api_id,
+    api_hash=api_hash,
+    bot_token=bot_token,
+    sleep_threshold=120,          # FloodWait auto-handle
+    workers=64,
+    max_concurrent_transmissions=4,
+)
 
 
 @bot.on_message(filters.command(["start"]))
@@ -64,9 +69,8 @@ async def help(bot: Client, message: Message):
         "**📘 2. Classplus**\n"
         "<blockquote>• **Extracts:** Free store preview courses, unpurchased batch previews, "
         "& purchased courses.</blockquote>\n"
-        "<blockquote>• **How it works:** Enter the app **ORG Code** + "
-        "**Phone Number/OTP** or **Access Token**. It extracts video streams "
-        "(`m3u8` / DRM / JW Player), notes (PDFs), and image assets.</blockquote>\n\n"
+        "<blockquote>• **How it works:** Paste your Classplus `x-access-token` and "
+        "Course ID. It extracts video streams (`.m3u8`), notes (PDFs), and image assets.</blockquote>\n\n"
         "**📒 3. Appx**\n"
         "<blockquote>• **Extracts:** Free demo lectures, free course previews, "
         "& purchased user batches.</blockquote>\n"
@@ -84,11 +88,10 @@ async def help(bot: Client, message: Message):
                              reply_markup=InlineKeyboardMarkup(keyboard))
 
 
-# --- REGISTER ENGINE HANDLERS ---
 register_pwwp_handlers(bot)
 register_cpwp_handlers(bot)
 register_appxwp_handlers(bot)
 
 
 if __name__ == "__main__":
-    bot.run()          # 👈 ye internally: start() -> idle() -> stop()
+    bot.run()
