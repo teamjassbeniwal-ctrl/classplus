@@ -1,4 +1,4 @@
-# two.py - Classplus full working version (recursive folder support)
+# two.py - Classplus full working version (root content first)
 import asyncio
 import json
 import logging
@@ -122,7 +122,7 @@ async def get_signed_video_url(session, headers, content_hash_id):
 
 
 async def fetch_folder_content(session, headers, course_id, folder_id):
-    """folderId ke andar ka content lo (videos, PDFs, subfolders)."""
+    """folderId ke andar ka content lo."""
     url = (f"{DEFAULT_API}/v2/course/content/get"
            f"?courseId={course_id}&folderId={folder_id}&storeContentEvent=false")
     r = await api_call(session, url, headers=headers)
@@ -138,8 +138,25 @@ async def fetch_folder_content(session, headers, course_id, folder_id):
     return []
 
 
+async def fetch_root_content(session, headers, course_id):
+    """Root content lo (bina folderId ke)."""
+    url = (f"{DEFAULT_API}/v2/course/content/get"
+           f"?courseId={course_id}&storeContentEvent=false")
+    r = await api_call(session, url, headers=headers)
+    if not r:
+        return []
+    data = r.get("data")
+    if isinstance(data, dict):
+        cc = data.get("courseContent")
+        if isinstance(cc, list):
+            return cc
+    if isinstance(data, list):
+        return data
+    return []
+
+
 async def fetch_course_tabs(session, headers, course_id):
-    """Root level tabs (folders) lo."""
+    """courseTabList se tabs lo (fallback)."""
     url = f"{DEFAULT_API}/v2/course/courseTabList/{course_id}"
     r = await api_call(session, url, headers=headers)
     if not r:
@@ -155,7 +172,7 @@ async def fetch_course_tabs(session, headers, course_id):
 
 
 async def walk_content(session, headers, course_id, items, prefix, all_items):
-    """Recursively content walk karo — folders ke andar bhi jao."""
+    """Content walk — folders ke andar bhi jao."""
     for item in items:
         if not isinstance(item, dict):
             continue
@@ -163,22 +180,25 @@ async def walk_content(session, headers, course_id, items, prefix, all_items):
         title = (prefix + " - " if prefix else "") + name
         ct = item.get("contentType")
 
-        # Folder (contentType=1) → recursive
+        # Folder (1) → recursive
         if ct == 1:
             folder_id = item.get("id")
             if folder_id:
                 logger.info(f"Entering folder: {title} (id={folder_id})")
-                sub = await fetch_folder_content(session, headers, course_id, folder_id)
-                await walk_content(session, headers, course_id, sub, title, all_items)
+                sub = await fetch_folder_content(
+                    session, headers, course_id, folder_id)
+                await walk_content(
+                    session, headers, course_id, sub, title, all_items)
 
-        # Video (contentType=2)
+        # Video (2)
         elif ct == 2:
             if item.get("drmProtected") == 1:
                 logger.warning(f"DRM video skipped: {title}")
                 continue
             content_hash = item.get("contentHashId")
             if content_hash:
-                signed = await get_signed_video_url(session, headers, content_hash)
+                signed = await get_signed_video_url(
+                    session, headers, content_hash)
                 if signed:
                     all_items.append((title, signed, "video"))
                     continue
@@ -186,13 +206,13 @@ async def walk_content(session, headers, course_id, items, prefix, all_items):
             else:
                 logger.warning(f"No contentHashId for: {title}")
 
-        # PDF (contentType=3)
+        # PDF (3)
         elif ct == 3:
             pdf_url = item.get("url")
             if pdf_url and pdf_url.startswith("http"):
                 all_items.append((title, pdf_url, "pdf"))
 
-        # Test (contentType=4) → skip
+        # Test (4) → skip
         elif ct == 4:
             continue
 
@@ -266,39 +286,57 @@ async def process_cpwp(bot, m, user_id):
             course_id = course_id.strip()
 
             headers = base_headers(token)
-
-            await editable.edit(f"**Fetching tabs for `{course_id}`... 🔍**")
-            tabs = await fetch_course_tabs(session, headers, course_id)
-            if not tabs:
-                await editable.edit(
-                    f"**No tabs found ❌**\n"
-                    f"Token expire ya course ID galat."
-                )
-                return
-
             start_time = time.time()
-            await status(editable, f"Extracting course `{course_id}`",
-                         0, len(tabs), start_time, "Scanning tabs...")
+
+            await status(editable, f"Extracting `{course_id}`",
+                         0, 1, start_time, "Fetching root content...")
 
             all_items = []
-            for idx, tab in enumerate(tabs, 1):
-                tab_name = tab.get("name") or tab.get("title") or f"Tab_{idx}"
-                await status(editable, f"Extracting course `{course_id}`",
-                             idx, len(tabs), start_time, f"📂 `{tab_name}`")
-                folder_id = tab.get("id") or tab.get("folderId") or tab.get("folder_id")
-                if folder_id:
-                    sub = await fetch_folder_content(
-                        session, headers, course_id, folder_id)
-                    await walk_content(
-                        session, headers, course_id, sub, tab_name, all_items)
-                else:
-                    await walk_content(
-                        session, headers, course_id, [tab], tab_name, all_items)
+
+            # STEP 1: Root content try karo
+            root = await fetch_root_content(session, headers, course_id)
+            if root:
+                logger.info(f"Root content: {len(root)} items")
+                await status(editable, f"Extracting `{course_id}`",
+                             1, 2, start_time,
+                             f"Walking {len(root)} root items...")
+                await walk_content(
+                    session, headers, course_id, root, "", all_items)
+
+            # STEP 2: Agar root se kuch nahi mila, tabs try karo
+            if not all_items:
+                logger.info("Root empty, trying courseTabList...")
+                tabs = await fetch_course_tabs(session, headers, course_id)
+                if tabs:
+                    logger.info(f"Tabs: {len(tabs)} items")
+                    await status(editable, f"Extracting `{course_id}`",
+                                 1, len(tabs), start_time,
+                                 f"Scanning {len(tabs)} tabs...")
+                    for idx, tab in enumerate(tabs, 1):
+                        tab_name = (tab.get("name") or tab.get("title")
+                                    or f"Tab_{idx}")
+                        await status(editable, f"Extracting `{course_id}`",
+                                     idx, len(tabs), start_time,
+                                     f"📂 `{tab_name}`")
+                        folder_id = (tab.get("id") or tab.get("folderId")
+                                     or tab.get("folder_id"))
+                        if folder_id:
+                            sub = await fetch_folder_content(
+                                session, headers, course_id, folder_id)
+                            await walk_content(
+                                session, headers, course_id, sub,
+                                tab_name, all_items)
+                        else:
+                            await walk_content(
+                                session, headers, course_id, [tab],
+                                tab_name, all_items)
 
             if not all_items:
                 await editable.edit(
-                    "**No content found ❌**\n"
-                    "Tabs mile lekin video/PDF nahi."
+                    "**No content found ❌**\n\n"
+                    "Root content + tabs dono empty.\n\n"
+                    "<blockquote>DevTools me `content/get?courseId=872509` "
+                    "ka response check karo</blockquote>"
                 )
                 return
 
