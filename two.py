@@ -1,4 +1,4 @@
-# two.py
+# two.py - Classplus OTP login + download/upload
 import asyncio
 import json
 import logging
@@ -29,8 +29,11 @@ def fmt_time(s):
 
 
 async def prompt(bot, m, editable, text, user_id):
-    full = text + "\n\n<blockquote>❌ **/cancel to abort**</blockquote>"
-    r = await ask_user(bot, m, editable, full, user_id)
+    r = await ask_user(
+        bot, m, editable,
+        text + "\n\n<blockquote>❌ **/cancel to abort**</blockquote>",
+        user_id,
+    )
     if r is None or r.strip().lower() == "/cancel":
         await editable.edit("**Cancelled ❌**")
         raise ProcessCancelledException()
@@ -45,8 +48,8 @@ async def status(editable, task, cur, total, start, activity):
             f"<blockquote>⚙️ **{task}**</blockquote>\n\n"
             f"📊 [{b}] `{pct:.1f}%` ({cur}/{total})\n"
             f"📌 {activity}\n"
-            f"⏱️ `{fmt_time(time.time() - start)}`\n\n"
-            f"<blockquote>❌ /cancel</blockquote>")
+            f"⏱️ `{fmt_time(time.time() - start)}`"
+        )
     except Exception:
         pass
 
@@ -109,6 +112,61 @@ def extract_video_url(d):
     return None
 
 
+async def send_otp(session, api, phone):
+    """Try multiple OTP-send endpoints/payloads (org-specific)."""
+    h = {"Client-Service": "Appx", "Auth-Key": "appxapi", "source": "website"}
+    payloads = [
+        {"email": phone, "countryCode": "+91"},
+        {"email": phone, "countryCode": "+91", "type": "login"},
+        {"username": phone, "countryCode": "+91"},
+        {"phone": phone, "countryCode": "+91"},
+    ]
+    endpoints = [
+        "/post/sendotp",
+        "/post/send-otp",
+        "/post/otp/send",
+        "/post/getotp",
+        "/post/get-otp",
+    ]
+    for ep in endpoints:
+        for p in payloads:
+            r = await api_call(session, f"{api}{ep}", headers=h, data=p, method="POST")
+            if r and r.get("status") == 200:
+                logger.info(f"OTP sent via {ep}")
+                return r, ep
+    return None, None
+
+
+async def verify_otp(session, api, phone, otp):
+    """Try multiple OTP-verify endpoints/payloads."""
+    h = {"Client-Service": "Appx", "Auth-Key": "appxapi", "source": "website"}
+    payloads = [
+        {"email": phone, "otp": otp},
+        {"email": phone, "otp": str(otp), "countryCode": "+91"},
+        {"username": phone, "otp": str(otp)},
+        {"phone": phone, "otp": str(otp), "countryCode": "+91"},
+    ]
+    endpoints = [
+        "/post/loginotp",
+        "/post/login",
+        "/post/userlogin",
+        "/post/otp/verify",
+        "/post/verifyotp",
+        "/post/verify-otp",
+    ]
+    for ep in endpoints:
+        for p in payloads:
+            r = await api_call(session, f"{api}{ep}", headers=h, data=p, method="POST")
+            if r and r.get("status") == 200 and r.get("data"):
+                tok = (r["data"].get("token")
+                       or r["data"].get("jwt_token")
+                       or r["data"].get("user_token"))
+                if tok:
+                    logger.info(f"Login via {ep}")
+                    return r, tok, ep
+    return None, None, None
+
+
 async def get_video_url(session, api, cid, vid, yt, headers, fw):
     u = (f"{api}/get/fetchVideoDetailsById?course_id={cid}"
          f"&folder_wise_course={fw}&ytflag={yt}&video_id={vid}")
@@ -120,7 +178,8 @@ async def get_video_url(session, api, cid, vid, yt, headers, fw):
         drm = await api_call(
             session,
             f"{api}/get/get_mpd_drm_links?videoid={vid}&folder_wise_course={fw}",
-            headers=headers)
+            headers=headers,
+        )
         if drm and drm.get("data"):
             for item in drm["data"]:
                 if not isinstance(item, dict):
@@ -145,7 +204,8 @@ async def extract_folder_wise(session, api, cid, headers):
         r = await api_call(
             session,
             f"{api}/get/folder_contentsv2?course_id={cid}&parent_id={parent}",
-            headers=headers)
+            headers=headers,
+        )
         if not r or "data" not in r:
             return
         for item in r["data"]:
@@ -154,17 +214,16 @@ async def extract_folder_wise(session, api, cid, headers):
             if mt == "FOLDER":
                 await recurse(item.get("id"), t)
             elif mt == "VIDEO":
-                direct = extract_video_url(item)
-                if direct:
-                    results.append((t, direct, "video"))
+                d = extract_video_url(item)
+                if d:
+                    results.append((t, d, "video"))
                 else:
                     v = await get_video_url(
                         session, api, cid, item.get("id"),
-                        item.get("ytFlag", "0"), headers, 1)
+                        item.get("ytFlag", "0"), headers, 1,
+                    )
                     if v:
                         results.append((t, v, "video"))
-                    else:
-                        logger.warning(f"No URL: {t}")
             elif mt in ("PDF", "TEST"):
                 pdf = appx_decrypt(item.get("pdf_link", ""))
                 if pdf and pdf.startswith("http"):
@@ -182,16 +241,18 @@ async def extract_live_course(session, api, cid, headers):
     r = await api_call(
         session,
         f"{api}/get/allsubjectfrmlivecourseclass?courseid={cid}&start=-1",
-        headers=headers)
+        headers=headers,
+    )
     if not r or "data" not in r:
         return results
     for subj in r["data"]:
         sid = subj.get("subjectid")
-        sn = subj.get("subject_name", f"Subject_{sid}")
+        sn = subj.get("subject_name", f"S{sid}")
         r2 = await api_call(
             session,
             f"{api}/get/alltopicfrmlivecourseclass?courseid={cid}&subjectid={sid}&start=-1",
-            headers=headers)
+            headers=headers,
+        )
         if not r2 or "data" not in r2:
             continue
         for topic in r2["data"]:
@@ -201,7 +262,8 @@ async def extract_live_course(session, api, cid, headers):
                 session,
                 f"{api}/get/livecourseclassbycoursesubtopconceptapiv3"
                 f"?topicid={tid}&start=-1&courseid={cid}&subjectid={sid}",
-                headers=headers)
+                headers=headers,
+            )
             if not r3 or "data" not in r3:
                 continue
             for item in r3["data"]:
@@ -209,13 +271,14 @@ async def extract_live_course(session, api, cid, headers):
                          + " - " + str(item.get("Title", "")))
                 mt = item.get("material_type", "")
                 if mt == "VIDEO":
-                    direct = extract_video_url(item)
-                    if direct:
-                        results.append((title, direct, "video"))
+                    d = extract_video_url(item)
+                    if d:
+                        results.append((title, d, "video"))
                     else:
                         v = await get_video_url(
                             session, api, cid, item.get("id"),
-                            item.get("ytFlag", "0"), headers, 0)
+                            item.get("ytFlag", "0"), headers, 0,
+                        )
                         if v:
                             results.append((title, v, "video"))
                 elif mt in ("PDF", "TEST"):
@@ -233,8 +296,10 @@ async def download_and_send(bot, m, editable, items, user_id, start_time):
     try:
         for idx, (title, url, kind) in enumerate(items, 1):
             safe = re.sub(r'[^\w\s\-\.]', '_', title).strip()[:80] or f"item_{idx}"
-            await status(editable, f"Download {idx}/{total}",
-                         idx - 1, total, start_time, f"⬇️ `{safe}`")
+            await status(
+                editable, f"Download {idx}/{total}",
+                idx - 1, total, start_time, f"⬇️ `{safe}`",
+            )
             if kind == "video":
                 local = await download_video(url, tmp, safe)
             else:
@@ -244,11 +309,13 @@ async def download_and_send(bot, m, editable, items, user_id, start_time):
                 continue
             try:
                 await editable.edit(
-                    f"⬆️ **Uploading {idx}/{total}**\n📄 `{safe}`")
+                    f"⬆️ **Uploading {idx}/{total}**\n📄 `{safe}`"
+                )
             except Exception:
                 pass
             uploaded = await upload_to_telegram(
-                bot, m.chat.id, local, caption=f"**{title}**")
+                bot, m.chat.id, local, caption=f"**{title}**"
+            )
             if uploaded:
                 ok += 1
             else:
@@ -262,7 +329,8 @@ async def download_and_send(bot, m, editable, items, user_id, start_time):
                 f"✅ **Complete!**\n\n"
                 f"📤 Sent: `{ok}`\n"
                 f"❌ Failed: `{fail}`\n"
-                f"⏱️ Time: `{fmt_time(time.time() - start_time)}`")
+                f"⏱️ `{fmt_time(time.time() - start_time)}`"
+            )
         except Exception:
             pass
     finally:
@@ -274,39 +342,66 @@ async def process_cpwp(bot, m, user_id):
     try:
         async with aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=120)) as session:
+
             org = await prompt(
                 bot, m, editable,
                 "**Enter Classplus ORG Code or API URL**\n\n"
-                "Examples:\n"
+                "Example:\n"
                 "• `postoffice` → `https://postofficeapi.classx.co.in`\n"
                 "• `https://yourapi.classx.co.in`\n\n"
-                f"<blockquote>Default Post Office code: `{DEFAULT_ORG}`. "
-                "If wrong → DevTools → Network → any API URL</blockquote>",
-                user_id)
+                f"<blockquote>Default: `{DEFAULT_ORG}`</blockquote>",
+                user_id,
+            )
             api = parse_org(org)
 
-            phone = await prompt(bot, m, editable,
-                                 "**Enter registered phone:**", user_id)
-            password = await prompt(bot, m, editable,
-                                    "**Enter password:**", user_id)
+            phone = await prompt(
+                bot, m, editable,
+                "**Enter registered 10-digit mobile number:**", user_id,
+            )
+            phone = re.sub(r'\D', '', phone)[-10:]
+            if len(phone) != 10:
+                await editable.edit("**Invalid phone number ❌**")
+                return
 
-            await editable.edit("🔑 **Authenticating...**")
-            headers = {"Client-Service": "Appx",
-                       "Auth-Key": "appxapi",
-                       "source": "website"}
-            data = {"email": phone, "password": password}
-            res = await api_call(session, f"{api}/post/userlogin",
-                                 headers=headers, data=data, method="POST")
-            if not res or res.get("status") != 200 or not res.get("data"):
-                msg = res.get('message', 'Invalid') if res else 'No response'
-                await editable.edit(f"**Login Failed ❌**\n`{msg}`")
+            await editable.edit("📨 **Sending OTP...**")
+            otp_resp, otp_ep = await send_otp(session, api, phone)
+            if not otp_resp:
+                await editable.edit(
+                    "**OTP send failed ❌**\n\n"
+                    "Possible reasons:\n"
+                    "• Wrong ORG code\n"
+                    "• Number not registered\n"
+                    "• Org uses different endpoint\n\n"
+                    "<blockquote>Open Classplus web → F12 → Network → "
+                    "click Send OTP → copy Request URL and paste full URL "
+                    "as ORG code</blockquote>"
+                )
                 return
-            d = res["data"]
-            token = d.get("token") or d.get("jwt_token") or d.get("user_token")
+
+            otp = await prompt(
+                bot, m, editable,
+                "**Enter OTP received on mobile:**", user_id,
+            )
+            otp = re.sub(r'\D', '', otp)
+
+            await editable.edit("🔑 **Verifying OTP...**")
+            login_resp, token, login_ep = await verify_otp(
+                session, api, phone, otp
+            )
             if not token:
-                await editable.edit("**No token in response ❌**")
+                await editable.edit(
+                    "**Login Failed ❌**\n\n"
+                    "OTP wrong or expired.\n"
+                    "Send `/start` again and use fresh OTP."
+                )
                 return
-            headers["Authorization"] = token
+
+            headers = {
+                "Client-Service": "Appx",
+                "Auth-Key": "appxapi",
+                "source": "website",
+                "Authorization": token,
+            }
 
             await editable.edit("**Fetching courses... 🔍**")
             courses = []
@@ -317,14 +412,20 @@ async def process_cpwp(bot, m, user_id):
                     courses.extend(r["data"])
             if not courses:
                 await editable.edit(
-                    "**No courses ❌**\nCheck org or account access.")
+                    "**No courses ❌**\n"
+                    "Account has no purchased courses, or wrong ORG."
+                )
                 return
 
             text = "".join(
-                f"<blockquote>**{i + 1}.** `{c.get('course_name', 'Untitled')}`</blockquote>\n"
-                for i, c in enumerate(courses))
-            idx = await prompt(bot, m, editable,
-                                f"**Select course:**\n\n{text}", user_id)
+                f"<blockquote>**{i + 1}.** `{c.get('course_name', 'Untitled')}`"
+                f"</blockquote>\n"
+                for i, c in enumerate(courses)
+            )
+            idx = await prompt(
+                bot, m, editable,
+                f"**Select course:**\n\n{text}", user_id,
+            )
             if not idx.isdigit() or not (1 <= int(idx) <= len(courses)):
                 await editable.edit("**Invalid ❌**")
                 return
@@ -336,8 +437,10 @@ async def process_cpwp(bot, m, user_id):
                             course.get("folderWiseCourse", 1))
 
             start_time = time.time()
-            await status(editable, f"Extracting: {cname}",
-                         0, 1, start_time, "Scanning...")
+            await status(
+                editable, f"Extracting: {cname}",
+                0, 1, start_time, "Scanning...",
+            )
 
             items = []
             if fw == 1:
@@ -347,24 +450,33 @@ async def process_cpwp(bot, m, user_id):
             else:
                 items = await extract_folder_wise(session, api, cid, headers)
                 if not items:
-                    items = await extract_live_course(session, api, cid, headers)
+                    items = await extract_live_course(
+                        session, api, cid, headers
+                    )
             if not items:
-                await editable.edit("**No content found ❌**")
+                await editable.edit(
+                    "**No content found ❌**\n"
+                    "Course may be empty or DRM-protected."
+                )
                 return
 
             videos = sum(1 for _, _, k in items if k == "video")
             pdfs = sum(1 for _, _, k in items if k == "pdf")
             choice = await prompt(
                 bot, m, editable,
-                f"**Found:**\n🎬 Videos: `{videos}`\n📄 PDFs: `{pdfs}`\n\n"
+                f"**Found:**\n"
+                f"🎬 Videos: `{videos}`\n"
+                f"📄 PDFs: `{pdfs}`\n\n"
                 f"**What to do?**\n"
                 f"**1.** 📥 Download files & send to chat\n"
                 f"**2.** 📝 Only send .txt with links",
-                user_id)
+                user_id,
+            )
 
             if choice == "1":
-                await download_and_send(bot, m, editable, items,
-                                        user_id, start_time)
+                await download_and_send(
+                    bot, m, editable, items, user_id, start_time
+                )
             else:
                 safe_cname = re.sub(r'[^\w\-]', '_', cname)[:40]
                 txt = f"{user_id}_{safe_cname}.txt"
@@ -372,7 +484,8 @@ async def process_cpwp(bot, m, user_id):
                     for t, u, _ in items:
                         f.write(f"{t}: {u}\n")
                 await m.reply_document(
-                    txt, caption=f"**{cname}**\n{len(items)} links")
+                    txt, caption=f"**{cname}**\n{len(items)} links"
+                )
                 try:
                     os.remove(txt)
                 except Exception:
@@ -381,6 +494,7 @@ async def process_cpwp(bot, m, user_id):
                     await editable.delete()
                 except Exception:
                     pass
+
     except ProcessCancelledException:
         pass
     except Exception as e:
@@ -395,4 +509,6 @@ def register_cpwp_handlers(bot: Client):
     @bot.on_callback_query(filters.regex("^cpwp$"))
     async def cpwp_cb(client: Client, cb):
         await cb.answer()
-        asyncio.create_task(process_cpwp(client, cb.message, cb.from_user.id))
+        asyncio.create_task(
+            process_cpwp(client, cb.message, cb.from_user.id)
+    )
