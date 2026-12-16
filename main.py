@@ -9,6 +9,7 @@ from config import api_id, api_hash, bot_token
 from one import register_pwwp_handlers
 from two import register_cpwp_handlers
 from three import register_appxwp_handlers
+from bulk_txt import register_bulk_handler
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s - %(levelname)s - %(message)s")
@@ -91,6 +92,7 @@ async def help(bot: Client, message: Message):
 register_pwwp_handlers(bot)
 register_cpwp_handlers(bot)
 register_appxwp_handlers(bot)
+register_bulk_handler(bot)
 
 
 if __name__ == "__main__":
