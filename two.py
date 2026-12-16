@@ -1,4 +1,4 @@
-# two.py - Classplus full working version with range-based bulk download
+# two.py - Classplus full working version with 2GB support + range bulk
 import asyncio
 import json
 import logging
@@ -11,13 +11,12 @@ import aiohttp
 from pyrogram import Client, filters
 
 from helpers import ask_user
-from video_utils import download_video, download_file, upload_to_telegram
+from video_utils import download_video, download_file, upload_to_telegram, SIZE_LIMIT
 
 logger = logging.getLogger(__name__)
 SEMAPHORE = asyncio.Semaphore(15)
 DEFAULT_API = "https://api.classplusapp.com"
-MAX_UPLOAD_MB = 100
-
+MAX_UPLOAD_MB = 2048
 
 class ProcessCancelledException(Exception):
     pass
@@ -75,6 +74,7 @@ def base_headers(token):
     return {
         "accept": "application/json, text/plain, */*",
         "accept-language": "en",
+        "accept-encoding": "gzip, deflate",
         "api-version": "52",
         "device-id": "157",
         "region": "IN",
@@ -125,14 +125,21 @@ async def api_call(session, url, headers=None, data=None, method="GET"):
     return None
 
 
-async def get_signed_video_url(session, headers, content_hash_id):
+async def get_signed_video_url(session, headers, content_hash_id, title=""):
     if not content_hash_id:
         return None
     enc = urllib.parse.quote(content_hash_id, safe="")
     url = f"{DEFAULT_API}/cams/uploader/video/jw-signed-url?contentId={enc}"
-    r = await api_call(session, url, headers=headers)
-    if r and r.get("url"):
-        return r["url"]
+    for attempt in range(3):
+        r = await api_call(session, url, headers=headers)
+        if r:
+            signed = r.get("url")
+            if not signed and isinstance(r.get("data"), dict):
+                signed = r["data"].get("url")
+            if signed:
+                return signed
+        await asyncio.sleep(1.5 ** attempt)
+    logger.warning(f"[VIDEO] Failed after 3 tries: {title[:60]}")
     return None
 
 
@@ -192,7 +199,7 @@ async def walk_content(session, headers, course_id, items, prefix, all_items):
             content_hash = item.get("contentHashId")
             if content_hash:
                 signed = await get_signed_video_url(
-                    session, headers, content_hash)
+                    session, headers, content_hash, title=title)
                 if signed:
                     all_items.append((title, signed, "video"))
                     continue
@@ -209,7 +216,7 @@ async def walk_content(session, headers, course_id, items, prefix, all_items):
 
 async def download_and_send(bot, m, editable, items, user_id, start_time):
     total = len(items)
-    ok = fail = skipped = 0
+    ok = fail = 0
     tmp = f"downloads/cp_{user_id}_{int(time.time())}"
     os.makedirs(tmp, exist_ok=True)
     try:
@@ -224,21 +231,12 @@ async def download_and_send(bot, m, editable, items, user_id, start_time):
             if not local:
                 fail += 1
                 continue
-            size_mb = os.path.getsize(local) / (1024 * 1024)
-            if size_mb > MAX_UPLOAD_MB:
-                logger.warning(f"Skipping {size_mb:.0f}MB: {title}")
-                skipped += 1
-                try:
-                    os.remove(local)
-                except Exception:
-                    pass
-                continue
             try:
                 await editable.edit(f"⬆️ **Uploading {idx}/{total}**\n📄 `{safe}`")
             except Exception:
                 pass
-            uploaded = await upload_to_telegram(bot, m.chat.id, local,
-                                                caption=f"**{title}**")
+            uploaded = await upload_to_telegram(
+                bot, m.chat.id, local, caption=f"**{title}**")
             if uploaded:
                 ok += 1
             else:
@@ -252,8 +250,8 @@ async def download_and_send(bot, m, editable, items, user_id, start_time):
                 f"✅ **Complete!**\n\n"
                 f"📤 Sent: `{ok}`\n"
                 f"❌ Failed: `{fail}`\n"
-                f"⏭️ Skipped: `{skipped}` (>{MAX_UPLOAD_MB}MB)\n"
-                f"⏱️ `{fmt_time(time.time() - start_time)}`"
+                f"⏱️ `{fmt_time(time.time() - start_time)}`\n\n"
+                f"<blockquote>Max size: 2GB (split at 50MB)</blockquote>"
             )
         except Exception:
             pass
@@ -312,10 +310,15 @@ async def process_cpwp(bot, m, user_id):
             pdfs = sum(1 for _, _, k in all_items if k == "pdf")
             total = len(all_items)
 
+            extra = ""
+            if videos == 0:
+                extra = ("\n⚠️ **No videos found** — "
+                         "jw-signed-url failing. Logs check karo.")
+
             choice = await prompt(
                 bot, m, editable,
                 f"**Found:**\n🎬 Videos: `{videos}`\n📄 PDFs: `{pdfs}`\n"
-                f"📦 Total: `{total}`\n\n"
+                f"📦 Total: `{total}`{extra}\n\n"
                 f"**What to do?**\n"
                 f"**1.** 📥 Download & send (all)\n"
                 f"**2.** 📝 Only .txt links\n"
@@ -416,4 +419,4 @@ def register_cpwp_handlers(bot: Client):
         await cb.answer()
         asyncio.create_task(
             process_cpwp(client, cb.message, cb.from_user.id)
-        )
+    )
