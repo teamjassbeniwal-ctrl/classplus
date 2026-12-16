@@ -1,4 +1,4 @@
-# two.py - Classplus (api.classplusapp.com) full working version
+# two.py - Classplus full working version (recursive folder support)
 import asyncio
 import json
 import logging
@@ -109,22 +109,11 @@ async def api_call(session, url, headers=None, data=None, method="GET"):
     return None
 
 
-def extract_video_url(d):
-    for k in ["video_url", "videoUrl", "hls_url", "hlsUrl", "stream_url",
-              "streamUrl", "mpd_url", "mpdUrl", "download_url", "downloadUrl",
-              "url", "file_url", "fileUrl", "video_link", "videoLink",
-              "source_url", "sourceUrl", "path", "link", "src"]:
-        v = d.get(k)
-        if v and isinstance(v, str) and (v.startswith("http") or v.startswith("//")):
-            return "https:" + v if v.startswith("//") else v
-    return None
-
-
-async def get_signed_video_url(session, headers, content_id):
-    """jw-signed-url call karke playable .m3u8 URL lo."""
-    if not content_id:
+async def get_signed_video_url(session, headers, content_hash_id):
+    """contentHashId → jw-signed-url → playable .m3u8 URL"""
+    if not content_hash_id:
         return None
-    enc = urllib.parse.quote(content_id, safe="")
+    enc = urllib.parse.quote(content_hash_id, safe="")
     url = f"{DEFAULT_API}/cams/uploader/video/jw-signed-url?contentId={enc}"
     r = await api_call(session, url, headers=headers)
     if r and r.get("url"):
@@ -132,8 +121,25 @@ async def get_signed_video_url(session, headers, content_id):
     return None
 
 
+async def fetch_folder_content(session, headers, course_id, folder_id):
+    """folderId ke andar ka content lo (videos, PDFs, subfolders)."""
+    url = (f"{DEFAULT_API}/v2/course/content/get"
+           f"?courseId={course_id}&folderId={folder_id}&storeContentEvent=false")
+    r = await api_call(session, url, headers=headers)
+    if not r:
+        return []
+    data = r.get("data")
+    if isinstance(data, dict):
+        cc = data.get("courseContent")
+        if isinstance(cc, list):
+            return cc
+    if isinstance(data, list):
+        return data
+    return []
+
+
 async def fetch_course_tabs(session, headers, course_id):
-    """courseTabList se tabs lo."""
+    """Root level tabs (folders) lo."""
     url = f"{DEFAULT_API}/v2/course/courseTabList/{course_id}"
     r = await api_call(session, url, headers=headers)
     if not r:
@@ -142,62 +148,53 @@ async def fetch_course_tabs(session, headers, course_id):
     if isinstance(data, list):
         return data
     if isinstance(data, dict):
-        for k in ("tabs", "courseTabs", "list", "items"):
+        for k in ("tabs", "courseTabs", "list", "items", "courseContent"):
             if isinstance(data.get(k), list):
                 return data[k]
     return []
 
 
-async def extract_tab_items(session, headers, tab):
-    """Tab se videos/PDFs extract karo."""
-    items = []
-    tab_name = str(tab.get("name") or tab.get("title") or "Tab")
+async def walk_content(session, headers, course_id, items, prefix, all_items):
+    """Recursively content walk karo — folders ke andar bhi jao."""
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("title") or "Untitled")
+        title = (prefix + " - " if prefix else "") + name
+        ct = item.get("contentType")
 
-    async def walk(nodes, prefix=""):
-        for item in (nodes if isinstance(nodes, list) else []):
-            if not isinstance(item, dict):
+        # Folder (contentType=1) → recursive
+        if ct == 1:
+            folder_id = item.get("id")
+            if folder_id:
+                logger.info(f"Entering folder: {title} (id={folder_id})")
+                sub = await fetch_folder_content(session, headers, course_id, folder_id)
+                await walk_content(session, headers, course_id, sub, title, all_items)
+
+        # Video (contentType=2)
+        elif ct == 2:
+            if item.get("drmProtected") == 1:
+                logger.warning(f"DRM video skipped: {title}")
                 continue
-            title = str(item.get("title") or item.get("name") or "Untitled")
-            t = (prefix + " - " if prefix else "") + title
-            mt = (item.get("material_type") or item.get("type") or "").upper()
+            content_hash = item.get("contentHashId")
+            if content_hash:
+                signed = await get_signed_video_url(session, headers, content_hash)
+                if signed:
+                    all_items.append((title, signed, "video"))
+                    continue
+                logger.warning(f"No signed URL for: {title}")
+            else:
+                logger.warning(f"No contentHashId for: {title}")
 
-            if mt in ("FOLDER", "SECTION", "CHAPTER"):
-                children = (item.get("children") or item.get("folders")
-                            or item.get("items") or item.get("content") or [])
-                await walk(children, t)
-            elif mt in ("VIDEO", "VIDEOS"):
-                content_id = item.get("contentId") or item.get("content_id")
-                if content_id:
-                    signed = await get_signed_video_url(session, headers, content_id)
-                    if signed:
-                        items.append((t, signed, "video"))
-                        continue
-                direct = extract_video_url(item)
-                if direct:
-                    items.append((t, direct, "video"))
-            elif mt in ("PDF", "TEST", "DOCUMENT"):
-                pdf = (item.get("pdf_link") or item.get("file_url")
-                       or item.get("url") or item.get("link"))
-                if pdf and pdf.startswith("http"):
-                    items.append((t, pdf, "pdf"))
+        # PDF (contentType=3)
+        elif ct == 3:
+            pdf_url = item.get("url")
+            if pdf_url and pdf_url.startswith("http"):
+                all_items.append((title, pdf_url, "pdf"))
 
-    content = tab.get("content") or tab.get("items") or tab.get("children")
-    if isinstance(content, list):
-        await walk(content)
-    return items
-
-
-async def fetch_course_name(session, headers, course_id):
-    for ep in [f"/v2/course/{course_id}?storeEvent=false",
-               f"/v2/course/{course_id}"]:
-        r = await api_call(session, f"{DEFAULT_API}{ep}", headers=headers)
-        if r and r.get("data") and isinstance(r["data"], dict):
-            d = r["data"]
-            name = (d.get("name") or d.get("title") or d.get("course_name")
-                    or d.get("courseName"))
-            if name:
-                return str(name)
-    return f"Course_{course_id}"
+        # Test (contentType=4) → skip
+        elif ct == 4:
+            continue
 
 
 async def download_and_send(bot, m, editable, items, user_id, start_time):
@@ -275,32 +272,33 @@ async def process_cpwp(bot, m, user_id):
             if not tabs:
                 await editable.edit(
                     f"**No tabs found ❌**\n"
-                    f"Token expire hua ya course ID galat.\n\n"
-                    f"<blockquote>DevTools me `courseTabList/{course_id}` "
-                    f"ka response check karo</blockquote>"
+                    f"Token expire ya course ID galat."
                 )
                 return
 
-            cname = await fetch_course_name(session, headers, course_id)
             start_time = time.time()
-            await status(editable, f"Extracting: {cname}",
+            await status(editable, f"Extracting course `{course_id}`",
                          0, len(tabs), start_time, "Scanning tabs...")
 
             all_items = []
             for idx, tab in enumerate(tabs, 1):
                 tab_name = tab.get("name") or tab.get("title") or f"Tab_{idx}"
-                await status(editable, f"Extracting: {cname}",
-                             idx, len(tabs), start_time,
-                             f"📂 `{tab_name}`")
-                items = await extract_tab_items(session, headers, tab)
-                all_items.extend(items)
+                await status(editable, f"Extracting course `{course_id}`",
+                             idx, len(tabs), start_time, f"📂 `{tab_name}`")
+                folder_id = tab.get("id") or tab.get("folderId") or tab.get("folder_id")
+                if folder_id:
+                    sub = await fetch_folder_content(
+                        session, headers, course_id, folder_id)
+                    await walk_content(
+                        session, headers, course_id, sub, tab_name, all_items)
+                else:
+                    await walk_content(
+                        session, headers, course_id, [tab], tab_name, all_items)
 
             if not all_items:
                 await editable.edit(
-                    "**No content found ❌**\n\n"
-                    "Tabs mile lekin video/PDF nahi.\n\n"
-                    "<blockquote>Tab click karte waqt jo request aaye "
-                    "uska URL bhejo</blockquote>"
+                    "**No content found ❌**\n"
+                    "Tabs mile lekin video/PDF nahi."
                 )
                 return
 
@@ -319,13 +317,13 @@ async def process_cpwp(bot, m, user_id):
                 await download_and_send(bot, m, editable, all_items,
                                         user_id, start_time)
             else:
-                safe_cname = re.sub(r'[^\w\-]', '_', cname)[:40]
+                safe_cname = re.sub(r'[^\w\-]', '_', f"course_{course_id}")[:40]
                 txt = f"{user_id}_{safe_cname}.txt"
                 with open(txt, "w", encoding="utf-8") as f:
                     for t, u, _ in all_items:
                         f.write(f"{t}: {u}\n")
                 await m.reply_document(
-                    txt, caption=f"**{cname}**\n{len(all_items)} links")
+                    txt, caption=f"**Course {course_id}**\n{len(all_items)} links")
                 try:
                     os.remove(txt)
                 except Exception:
