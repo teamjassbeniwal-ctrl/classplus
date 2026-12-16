@@ -1,4 +1,4 @@
-# two.py - Classplus (api.classplusapp.com) token-based downloader
+# two.py - Classplus (api.classplusapp.com) full working version
 import asyncio
 import json
 import logging
@@ -6,10 +6,11 @@ import os
 import re
 import shutil
 import time
+import urllib.parse
 import aiohttp
 from pyrogram import Client, filters
 
-from helpers import ask_user, appx_decrypt
+from helpers import ask_user
 from video_utils import download_video, download_file, upload_to_telegram
 
 logger = logging.getLogger(__name__)
@@ -119,8 +120,20 @@ def extract_video_url(d):
     return None
 
 
+async def get_signed_video_url(session, headers, content_id):
+    """jw-signed-url call karke playable .m3u8 URL lo."""
+    if not content_id:
+        return None
+    enc = urllib.parse.quote(content_id, safe="")
+    url = f"{DEFAULT_API}/cams/uploader/video/jw-signed-url?contentId={enc}"
+    r = await api_call(session, url, headers=headers)
+    if r and r.get("url"):
+        return r["url"]
+    return None
+
+
 async def fetch_course_tabs(session, headers, course_id):
-    """Exact endpoint from your DevTools: /v2/course/courseTabList/{course_id}"""
+    """courseTabList se tabs lo."""
     url = f"{DEFAULT_API}/v2/course/courseTabList/{course_id}"
     r = await api_call(session, url, headers=headers)
     if not r:
@@ -136,66 +149,47 @@ async def fetch_course_tabs(session, headers, course_id):
 
 
 async def extract_tab_items(session, headers, tab):
-    """Extract videos/PDFs from a single tab."""
+    """Tab se videos/PDFs extract karo."""
     items = []
-    tab_id = tab.get("id") or tab.get("tabId") or tab.get("tab_id")
     tab_name = str(tab.get("name") or tab.get("title") or "Tab")
 
-    # Try direct content in tab
-    content = tab.get("content") or tab.get("items") or tab.get("children")
-    if isinstance(content, list):
-        for item in content:
+    async def walk(nodes, prefix=""):
+        for item in (nodes if isinstance(nodes, list) else []):
             if not isinstance(item, dict):
                 continue
-            t = f"{tab_name} - {item.get('title') or item.get('name') or 'Untitled'}"
+            title = str(item.get("title") or item.get("name") or "Untitled")
+            t = (prefix + " - " if prefix else "") + title
             mt = (item.get("material_type") or item.get("type") or "").upper()
-            if mt in ("VIDEO", "VIDEOS"):
-                d = extract_video_url(item)
-                if d:
-                    items.append((t, d, "video"))
+
+            if mt in ("FOLDER", "SECTION", "CHAPTER"):
+                children = (item.get("children") or item.get("folders")
+                            or item.get("items") or item.get("content") or [])
+                await walk(children, t)
+            elif mt in ("VIDEO", "VIDEOS"):
+                content_id = item.get("contentId") or item.get("content_id")
+                if content_id:
+                    signed = await get_signed_video_url(session, headers, content_id)
+                    if signed:
+                        items.append((t, signed, "video"))
+                        continue
+                direct = extract_video_url(item)
+                if direct:
+                    items.append((t, direct, "video"))
             elif mt in ("PDF", "TEST", "DOCUMENT"):
                 pdf = (item.get("pdf_link") or item.get("file_url")
                        or item.get("url") or item.get("link"))
                 if pdf and pdf.startswith("http"):
                     items.append((t, pdf, "pdf"))
 
-    # If tab has an ID, try fetching its content
-    if tab_id and not items:
-        endpoints = [
-            f"/v2/course/courseTabList/{tab_id}/content",
-            f"/v2/course/courseTabContent/{tab_id}",
-            f"/v2/course/tab/{tab_id}/content",
-        ]
-        for ep in endpoints:
-            r = await api_call(session, f"{DEFAULT_API}{ep}", headers=headers)
-            if not r or not r.get("data"):
-                continue
-            data = r["data"]
-            if isinstance(data, list):
-                for item in data:
-                    if not isinstance(item, dict):
-                        continue
-                    t = f"{tab_name} - {item.get('title') or item.get('name') or 'Untitled'}"
-                    mt = (item.get("material_type") or item.get("type") or "").upper()
-                    if mt in ("VIDEO", "VIDEOS"):
-                        d = extract_video_url(item)
-                        if d:
-                            items.append((t, d, "video"))
-                    elif mt in ("PDF", "TEST", "DOCUMENT"):
-                        pdf = (item.get("pdf_link") or item.get("file_url")
-                               or item.get("url") or item.get("link"))
-                        if pdf and pdf.startswith("http"):
-                            items.append((t, pdf, "pdf"))
-            if items:
-                break
-
+    content = tab.get("content") or tab.get("items") or tab.get("children")
+    if isinstance(content, list):
+        await walk(content)
     return items
 
 
-async def fetch_course_info(session, headers, course_id):
-    """Fetch course name from course list or course details."""
-    # Try course details endpoint
-    for ep in [f"/v2/course/{course_id}", f"/v2/course/org/course/{course_id}"]:
+async def fetch_course_name(session, headers, course_id):
+    for ep in [f"/v2/course/{course_id}?storeEvent=false",
+               f"/v2/course/{course_id}"]:
         r = await api_call(session, f"{DEFAULT_API}{ep}", headers=headers)
         if r and r.get("data") and isinstance(r["data"], dict):
             d = r["data"]
@@ -268,8 +262,7 @@ async def process_cpwp(bot, m, user_id):
             course_id = await prompt(
                 bot, m, editable,
                 "**Enter Course ID**\n\n"
-                "<blockquote>Aapke URL me: "
-                "`web.classplusapp.com/store/course/872509/...` "
+                "<blockquote>URL me: `web.classplusapp.com/store/course/872509/...` "
                 "→ Course ID = `872509`</blockquote>",
                 user_id,
             )
@@ -277,23 +270,18 @@ async def process_cpwp(bot, m, user_id):
 
             headers = base_headers(token)
 
-            await editable.edit(f"**Fetching tabs for course `{course_id}`... 🔍**")
+            await editable.edit(f"**Fetching tabs for `{course_id}`... 🔍**")
             tabs = await fetch_course_tabs(session, headers, course_id)
             if not tabs:
                 await editable.edit(
-                    f"**No tabs found ❌**\n\n"
-                    f"Course ID: `{course_id}`\n"
-                    f"Check karo:\n"
-                    f"• Token expire nahi hua\n"
-                    f"• Course ID sahi hai\n"
-                    f"• Aapne course kharida hai\n\n"
-                    f"<blockquote>DevTools Network me "
-                    f"`courseTabList/{course_id}` request ka response "
-                    f"check karo</blockquote>"
+                    f"**No tabs found ❌**\n"
+                    f"Token expire hua ya course ID galat.\n\n"
+                    f"<blockquote>DevTools me `courseTabList/{course_id}` "
+                    f"ka response check karo</blockquote>"
                 )
                 return
 
-            cname = await fetch_course_info(session, headers, course_id)
+            cname = await fetch_course_name(session, headers, course_id)
             start_time = time.time()
             await status(editable, f"Extracting: {cname}",
                          0, len(tabs), start_time, "Scanning tabs...")
@@ -310,9 +298,9 @@ async def process_cpwp(bot, m, user_id):
             if not all_items:
                 await editable.edit(
                     "**No content found ❌**\n\n"
-                    "Tabs mile lekin content nahi.\n"
-                    "DevTools me tab click karke jo request aaye "
-                    "uska URL bhejo."
+                    "Tabs mile lekin video/PDF nahi.\n\n"
+                    "<blockquote>Tab click karte waqt jo request aaye "
+                    "uska URL bhejo</blockquote>"
                 )
                 return
 
