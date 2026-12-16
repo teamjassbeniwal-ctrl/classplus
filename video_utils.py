@@ -10,12 +10,14 @@ logger = logging.getLogger(__name__)
 DEFAULT_HEADERS = {
     "Referer": "https://www.classplusapp.com/",
     "Origin": "https://www.classplusapp.com",
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                  "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                   "Chrome/120.0.0.0 Safari/537.36"),
 }
 
 
-async def download_video(url, output_dir, filename, progress_callback=None, headers=None):
+async def download_video(url, output_dir, filename, progress_callback=None,
+                         headers=None):
     os.makedirs(output_dir, exist_ok=True)
     safe = re.sub(r'[^\w\s\-\.]', '_', filename).strip()[:80] or "video"
     hdrs = headers or DEFAULT_HEADERS
@@ -27,12 +29,15 @@ async def download_video(url, output_dir, filename, progress_callback=None, head
 async def _nm3u8(url, out, name, headers, cb):
     cmd = ["N_m3u8DL-RE", url, "--save-dir", out, "--save-name", name,
            "--auto-select", "--mux-after-done", "format=mkv",
-           "--no-log", "--thread-count", "16"]
+           "--no-log", "--thread-count", "16",
+           "--download-retry-count", "5",
+           "--http-request-timeout", "30"]
     for k, v in headers.items():
         cmd.extend(["--header", f"{k}: {v}"])
     try:
         proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            *cmd, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT)
         last = -1.0
         async for line in proc.stdout:
             text = line.decode(errors="ignore").strip()
@@ -47,7 +52,8 @@ async def _nm3u8(url, out, name, headers, cb):
                         pass
         await proc.wait()
         if proc.returncode != 0:
-            return None
+            # Fallback to yt-dlp
+            return await _ytdlp(url, out, name, headers, cb)
         for ext in (".mkv", ".mp4"):
             p = os.path.join(out, name + ext)
             if os.path.exists(p):
@@ -58,17 +64,21 @@ async def _nm3u8(url, out, name, headers, cb):
         return None
     except FileNotFoundError:
         logger.error("N_m3u8DL-RE not installed")
-        return None
+        return await _ytdlp(url, out, name, headers, cb)
 
 
 async def _ytdlp(url, out, name, headers, cb):
     cmd = ["yt-dlp", url, "-o", os.path.join(out, name + ".%(ext)s"),
-           "--no-playlist", "--newline"]
+           "--no-playlist", "--newline",
+           "--socket-timeout", "30",
+           "--retries", "5",
+           "--fragment-retries", "10"]
     for k, v in headers.items():
         cmd.extend(["--add-header", f"{k}:{v}"])
     try:
         proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+            *cmd, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT)
         async for line in proc.stdout:
             text = line.decode(errors="ignore").strip()
             m = re.search(r'(\d+\.\d+)%', text)
@@ -89,7 +99,8 @@ async def _ytdlp(url, out, name, headers, cb):
         return None
 
 
-async def upload_to_telegram(bot: Client, chat_id: int, file_path: str, caption: str = "") -> bool:
+async def upload_to_telegram(bot: Client, chat_id: int, file_path: str,
+                             caption: str = "") -> bool:
     try:
         if not os.path.exists(file_path):
             return False
@@ -103,13 +114,24 @@ async def upload_to_telegram(bot: Client, chat_id: int, file_path: str, caption:
                 f"<blockquote>Telegram bots cannot upload >2GB.</blockquote>")
             return False
         logger.info(f"Uploading {os.path.basename(file_path)} ({size_mb:.1f}MB)")
-        if ext in (".mp4", ".mkv", ".webm", ".mov"):
-            await bot.send_video(chat_id=chat_id, video=file_path,
-                                 caption=caption[:1024], supports_streaming=True)
-        else:
-            await bot.send_document(chat_id=chat_id, document=file_path,
-                                    caption=caption[:1024])
-        return True
+        try:
+            if ext in (".mp4", ".mkv", ".webm", ".mov"):
+                await asyncio.wait_for(
+                    bot.send_video(chat_id=chat_id, video=file_path,
+                                   caption=caption[:1024],
+                                   supports_streaming=True),
+                    timeout=600,
+                )
+            else:
+                await asyncio.wait_for(
+                    bot.send_document(chat_id=chat_id, document=file_path,
+                                      caption=caption[:1024]),
+                    timeout=600,
+                )
+            return True
+        except asyncio.TimeoutError:
+            logger.error(f"Upload timeout: {file_path}")
+            return False
     except Exception as e:
         logger.error(f"Upload failed: {e}")
         return False
@@ -120,9 +142,13 @@ async def download_file(url, output_dir, filename):
     try:
         os.makedirs(output_dir, exist_ok=True)
         path = os.path.join(output_dir, filename)
-        async with aiohttp.ClientSession() as s:
-            async with s.get(url, timeout=aiohttp.ClientTimeout(total=600),
-                             headers={"User-Agent": DEFAULT_HEADERS["User-Agent"]}) as r:
+        timeout = aiohttp.ClientTimeout(total=600, sock_read=120)
+        async with aiohttp.ClientSession(timeout=timeout) as s:
+            async with s.get(url, headers={
+                "User-Agent": DEFAULT_HEADERS["User-Agent"],
+                "Referer": "https://web.classplusapp.com/",
+                "Origin": "https://web.classplusapp.com",
+            }) as r:
                 if r.status != 200:
                     return None
                 with open(path, "wb") as f:
@@ -132,4 +158,3 @@ async def download_file(url, output_dir, filename):
     except Exception as e:
         logger.error(f"download_file: {e}")
         return None
-
