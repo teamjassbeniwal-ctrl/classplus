@@ -36,6 +36,7 @@ def run_web():
 async def main_async():
     # Create client INSIDE async context (this is the fix)
     bot = Client("techvjbot", api_id=api_id, api_hash=api_hash, bot_token=bot_token)
+    bot.loop = asyncio.get_running_loop()
 
     @bot.on_message(filters.command(["start"]))
     async def start(bot: Client, message: Message):
