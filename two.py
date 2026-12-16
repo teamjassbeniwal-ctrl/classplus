@@ -1,4 +1,4 @@
-# two.py - Classplus full working version
+# two.py - Classplus full working version with range-based bulk download
 import asyncio
 import json
 import logging
@@ -16,7 +16,7 @@ from video_utils import download_video, download_file, upload_to_telegram
 logger = logging.getLogger(__name__)
 SEMAPHORE = asyncio.Semaphore(15)
 DEFAULT_API = "https://api.classplusapp.com"
-MAX_UPLOAD_MB = 100   # 100 MB se bada file skip
+MAX_UPLOAD_MB = 100
 
 
 class ProcessCancelledException(Exception):
@@ -28,6 +28,21 @@ def fmt_time(s):
     m, s = divmod(s, 60)
     h, m = divmod(m, 60)
     return f"{h:02d}h {m:02d}m {s:02d}s" if h else f"{m:02d}m {s:02d}s"
+
+
+def parse_range(range_str, total):
+    """'1-10' ya '23-66' ya '5' → (start, end) 0-based."""
+    range_str = range_str.strip()
+    if "-" in range_str:
+        parts = range_str.split("-", 1)
+        start = int(parts[0].strip()) - 1
+        end = int(parts[1].strip())
+    else:
+        start = int(range_str) - 1
+        end = start + 1
+    start = max(0, start)
+    end = min(total, end)
+    return start, end
 
 
 async def prompt(bot, m, editable, text, user_id):
@@ -295,26 +310,31 @@ async def process_cpwp(bot, m, user_id):
 
             videos = sum(1 for _, _, k in all_items if k == "video")
             pdfs = sum(1 for _, _, k in all_items if k == "pdf")
+            total = len(all_items)
+
             choice = await prompt(
                 bot, m, editable,
-                f"**Found:**\n🎬 Videos: `{videos}`\n📄 PDFs: `{pdfs}`\n\n"
+                f"**Found:**\n🎬 Videos: `{videos}`\n📄 PDFs: `{pdfs}`\n"
+                f"📦 Total: `{total}`\n\n"
                 f"**What to do?**\n"
-                f"**1.** 📥 Download & send\n"
-                f"**2.** 📝 Only .txt links",
+                f"**1.** 📥 Download & send (all)\n"
+                f"**2.** 📝 Only .txt links\n"
+                f"**3.** 📄 TXT se range download (1-10, 23-66...)",
                 user_id,
             )
 
             if choice == "1":
                 await download_and_send(bot, m, editable, all_items,
                                         user_id, start_time)
-            else:
+
+            elif choice == "2":
                 safe_cname = re.sub(r'[^\w\-]', '_', f"course_{course_id}")[:40]
                 txt = f"{user_id}_{safe_cname}.txt"
                 with open(txt, "w", encoding="utf-8") as f:
                     for t, u, _ in all_items:
                         f.write(f"{t}: {u}\n")
                 await m.reply_document(
-                    txt, caption=f"**Course {course_id}**\n{len(all_items)} links")
+                    txt, caption=f"**Course {course_id}**\n{total} links")
                 try:
                     os.remove(txt)
                 except Exception:
@@ -323,6 +343,63 @@ async def process_cpwp(bot, m, user_id):
                     await editable.delete()
                 except Exception:
                     pass
+
+            elif choice == "3":
+                safe_cname = re.sub(r'[^\w\-]', '_', f"course_{course_id}")[:40]
+                txt = f"{user_id}_{safe_cname}.txt"
+                with open(txt, "w", encoding="utf-8") as f:
+                    for t, u, _ in all_items:
+                        f.write(f"{t}: {u}\n")
+                await m.reply_document(
+                    txt,
+                    caption=f"**Course {course_id}**\n{total} links\n\n"
+                            f"<blockquote>Range bhejo (jaise `1-10` ya `23-66`)</blockquote>",
+                )
+                try:
+                    os.remove(txt)
+                except Exception:
+                    pass
+
+                range_str = await prompt(
+                    bot, m, editable,
+                    f"**Range bhejo** (1-{total})\n\n"
+                    f"Examples:\n"
+                    f"• `1-10` → pehle 10 files\n"
+                    f"• `23-66` → 23 se 66 tak\n"
+                    f"• `5` → sirf 5th file\n"
+                    f"• `1-{total}` → saari files",
+                    user_id,
+                )
+                try:
+                    start, end = parse_range(range_str, total)
+                except (ValueError, IndexError):
+                    await editable.edit(
+                        "**❌ Galat range format**\n"
+                        "Example: `1-10` ya `23-66`"
+                    )
+                    return
+
+                if start >= end:
+                    await editable.edit(
+                        f"**❌ Empty range**\n"
+                        f"`{range_str}` → koi file nahi\n"
+                        f"Valid: `1-{total}`"
+                    )
+                    return
+
+                selected = all_items[start:end]
+                await editable.edit(
+                    f"**📥 Downloading {len(selected)} files**\n\n"
+                    f"📊 **Range:** `{start + 1}-{end}` / `{total}`\n"
+                    f"⏱️ `{fmt_time(time.time() - start_time)}`"
+                )
+                await download_and_send(
+                    bot, m, editable, selected,
+                    user_id, start_time)
+
+            else:
+                await editable.edit("**❌ Invalid choice. Send 1, 2, or 3.**")
+
     except ProcessCancelledException:
         pass
     except Exception as e:
