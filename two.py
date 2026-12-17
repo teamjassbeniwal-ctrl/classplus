@@ -1,4 +1,4 @@
-# two.py - Classplus full working version with 2GB support + range bulk
+# two.py - Classplus full working version
 import asyncio
 import json
 import logging
@@ -11,12 +11,13 @@ import aiohttp
 from pyrogram import Client, filters
 
 from helpers import ask_user
-from video_utils import download_video, download_file, upload_to_telegram, SIZE_LIMIT
+from video_utils import download_video, download_file, upload_to_telegram
 
 logger = logging.getLogger(__name__)
 SEMAPHORE = asyncio.Semaphore(15)
 DEFAULT_API = "https://api.classplusapp.com"
 MAX_UPLOAD_MB = 2048
+
 
 class ProcessCancelledException(Exception):
     pass
@@ -30,7 +31,6 @@ def fmt_time(s):
 
 
 def parse_range(range_str, total):
-    """'1-10' ya '23-66' ya '5' → (start, end) 0-based."""
     range_str = range_str.strip()
     if "-" in range_str:
         parts = range_str.split("-", 1)
@@ -74,7 +74,6 @@ def base_headers(token):
     return {
         "accept": "application/json, text/plain, */*",
         "accept-language": "en",
-        "accept-encoding": "gzip, deflate",
         "api-version": "52",
         "device-id": "157",
         "region": "IN",
@@ -83,6 +82,12 @@ def base_headers(token):
         "user-agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                        "AppleWebKit/537.36 (KHTML, like Gecko) "
                        "Chrome/159.0.0.0 Safari/537.36"),
+        "sec-ch-ua": '"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"',
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": '"Windows"',
+        "sec-fetch-dest": "empty",
+        "sec-fetch-mode": "cors",
+        "sec-fetch-site": "same-site",
         "x-access-token": token,
     }
 
@@ -127,20 +132,46 @@ async def api_call(session, url, headers=None, data=None, method="GET"):
 
 async def get_signed_video_url(session, headers, content_hash_id, title=""):
     if not content_hash_id:
+        logger.warning(f"[VIDEO] No contentHashId: {title[:60]}")
         return None
     enc = urllib.parse.quote(content_hash_id, safe="")
     url = f"{DEFAULT_API}/cams/uploader/video/jw-signed-url?contentId={enc}"
-    for attempt in range(3):
-        r = await api_call(session, url, headers=headers)
-        if r:
-            signed = r.get("url")
-            if not signed and isinstance(r.get("data"), dict):
-                signed = r["data"].get("url")
-            if signed:
-                return signed
-        await asyncio.sleep(1.5 ** attempt)
-    logger.warning(f"[VIDEO] Failed after 3 tries: {title[:60]}")
-    return None
+
+    try:
+        async with session.get(url, headers=headers) as r:
+            status_code = r.status
+            text = await r.text()
+
+        logger.info(f"[VIDEO] {title[:50]} → status={status_code} len={len(text)}")
+        logger.info(f"[VIDEO] BODY: {text[:500]}")
+
+        if status_code != 200:
+            logger.warning(f"[VIDEO] Bad status {status_code}: {text[:200]}")
+            return None
+
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as e:
+            logger.warning(f"[VIDEO] JSON fail: {e}")
+            return None
+
+        signed = data.get("url") or data.get("signedUrl")
+        if not signed and isinstance(data.get("data"), dict):
+            signed = data["data"].get("url") or data["data"].get("signedUrl")
+        if not signed and isinstance(data.get("result"), dict):
+            signed = data["result"].get("url")
+        if isinstance(data.get("data"), str) and data["data"].startswith("http"):
+            signed = data["data"]
+
+        if signed:
+            logger.info(f"[VIDEO] ✅ {title[:50]}: {signed[:80]}...")
+            return signed
+
+        logger.warning(f"[VIDEO] ❌ No URL in response: {str(data)[:300]}")
+        return None
+    except Exception as e:
+        logger.exception(f"[VIDEO] Exception for {title[:50]}: {e}")
+        return None
 
 
 async def fetch_folder_content(session, headers, course_id, folder_id):
@@ -235,8 +266,8 @@ async def download_and_send(bot, m, editable, items, user_id, start_time):
                 await editable.edit(f"⬆️ **Uploading {idx}/{total}**\n📄 `{safe}`")
             except Exception:
                 pass
-            uploaded = await upload_to_telegram(
-                bot, m.chat.id, local, caption=f"**{title}**")
+            uploaded = await upload_to_telegram(bot, m.chat.id, local,
+                                                caption=f"**{title}**")
             if uploaded:
                 ok += 1
             else:
@@ -251,7 +282,7 @@ async def download_and_send(bot, m, editable, items, user_id, start_time):
                 f"📤 Sent: `{ok}`\n"
                 f"❌ Failed: `{fail}`\n"
                 f"⏱️ `{fmt_time(time.time() - start_time)}`\n\n"
-                f"<blockquote>Max size: 2GB (split at 50MB)</blockquote>"
+                f"<blockquote>Max size: 2GB (direct upload)</blockquote>"
             )
         except Exception:
             pass
@@ -419,4 +450,4 @@ def register_cpwp_handlers(bot: Client):
         await cb.answer()
         asyncio.create_task(
             process_cpwp(client, cb.message, cb.from_user.id)
-    )
+                        )
