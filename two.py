@@ -449,3 +449,159 @@ def register_cpwp_handlers(bot: Client):
     async def cpwp_cb(client: Client, cb):
         await cb.answer()
         asyncio.create_task(process_cpwp(client, cb.message, cb.from_user.id))
+
+# ══════════════════════════════════════════════════════════════
+# DIRECT URL / TXT DOWNLOAD — paste at end of two.py
+# ══════════════════════════════════════════════════════════════
+
+def parse_urls_from_txt(txt_path):
+    items = []
+    with open(txt_path, 'r', encoding='utf-8', errors='ignore') as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            url = None
+            title = None
+            if ': https://' in line:
+                idx = line.index(': https://')
+                title = line[:idx].strip()
+                url = 'https://' + line[idx + 11:].strip()
+            elif ': http://' in line:
+                idx = line.index(': http://')
+                title = line[:idx].strip()
+                url = 'http://' + line[idx + 10:].strip()
+            elif line.startswith(('http://', 'https://')):
+                url = line
+                title = url.rsplit('/', 1)[-1].split('?')[0][:80] or f"file_{len(items) + 1}"
+            if not url:
+                continue
+            ul = url.lower()
+            kind = 'video' if any(x in ul for x in ['.m3u8', '.mpd', '.mp4', '.mkv', '.webm']) else 'pdf'
+            items.append((title or f"Item {len(items) + 1}", url, kind))
+    return items
+
+
+async def process_direct_txt(bot, m, txt_path, user_id):
+    items = parse_urls_from_txt(txt_path)
+    if not items:
+        await m.reply_text("**❌ No URLs found**")
+        return
+    videos = sum(1 for _, _, k in items if k == 'video')
+    pdfs = sum(1 for _, _, k in items if k == 'pdf')
+    total = len(items)
+
+    editable = await m.reply_text(
+        f"**✅ Found {total} URLs**\n\n🎬 Videos: `{videos}`\n📄 PDFs: `{pdfs}`\n\n"
+        f"<blockquote>⚠️ hdnts tokens expire in ~30 min. Download fast!</blockquote>")
+
+    fc = await prompt(bot, m, editable,
+        f"**Filter?**\n\n**1.** 📹 Only Videos ({videos})\n"
+        f"**2.** 📄 Only PDFs ({pdfs})\n**3.** 📦 All ({total})", user_id)
+
+    if fc == "1":
+        filtered = [i for i in items if i[2] == 'video']
+    elif fc == "2":
+        filtered = [i for i in items if i[2] == 'pdf']
+    elif fc == "3":
+        filtered = items
+    else:
+        await editable.edit("**❌ Invalid**")
+        return
+    if not filtered:
+        await editable.edit("**❌ No files match**")
+        return
+
+    ftotal = len(filtered)
+    r = await prompt(bot, m, editable,
+        f"**Range bhejo** (1-{ftotal})\n\nExamples:\n"
+        f"• `1-10` — first 10\n• `1-{ftotal}` — all\n• `5` — single", user_id)
+    try:
+        start, end = parse_range(r, ftotal)
+    except (ValueError, IndexError):
+        await editable.edit("**❌ Invalid range**")
+        return
+    if start >= end:
+        await editable.edit("**❌ Empty range**")
+        return
+
+    selected = filtered[start:end]
+    await editable.edit(
+        f"**📥 Downloading {len(selected)} files**\n\n"
+        f"📊 **Range:** `{start + 1}-{end}` / `{ftotal}`")
+    start_time = time.time()
+    await download_and_send(bot, m, editable, selected, user_id, start_time)
+
+
+def register_direct_dl_handlers(bot: Client):
+    @bot.on_message(filters.command(["dl", "download"]))
+    async def dl_command(client: Client, message):
+        user_id = message.from_user.id
+        editable = await message.reply_text("**⏳ Processing...**")
+        try:
+            if message.reply_to_message and message.reply_to_message.document:
+                doc = message.reply_to_message.document
+                if doc.file_name and doc.file_name.lower().endswith('.txt'):
+                    await editable.edit("**📥 Downloading .txt...**")
+                    txt_path = await client.download_media(doc, file_name=f"dl_{user_id}.txt")
+                    if txt_path:
+                        await process_direct_txt(client, message, txt_path, user_id)
+                        try: os.remove(txt_path)
+                        except: pass
+                    return
+                else:
+                    await editable.edit("**❌ Reply to a .txt file only**")
+                    return
+            text = message.text or ""
+            url = None
+            for part in text.split()[1:]:
+                if part.startswith(('http://', 'https://')):
+                    url = part
+                    break
+            if not url:
+                await editable.edit(
+                    "**❌ No URL found**\n\n**Usage:**\n"
+                    "• `/dl <url>` — single URL\n"
+                    "• Reply `.txt` + `/dl` — from file\n"
+                    "• Send `.txt` directly — auto-download")
+                return
+            ul = url.lower()
+            kind = 'video' if any(x in ul for x in ['.m3u8', '.mpd', '.mp4', '.mkv']) else 'pdf'
+            name = url.rsplit('/', 1)[-1].split('?')[0][:80] or "file"
+            await editable.edit(f"**📥 Downloading:** `{name[:60]}`")
+            start_time = time.time()
+            await download_and_send(client, message, editable,
+                                    [(name, url, kind)], user_id, start_time)
+        except Exception as e:
+            logger.exception("Direct DL error:")
+            try: await editable.edit(f"**Error:** `{e}`")
+            except: pass
+
+    @bot.on_message(filters.document & filters.private)
+    async def txt_auto_handler(client: Client, message):
+        doc = message.document
+        if not doc or not doc.file_name:
+            return
+        if not doc.file_name.lower().endswith('.txt'):
+            return
+        user_id = message.from_user.id
+        editable = await message.reply_text("**📄 Checking .txt...**")
+        try:
+            txt_path = await client.download_media(doc, file_name=f"dl_{user_id}.txt")
+            if not txt_path:
+                await editable.edit("**❌ Failed**")
+                return
+            items = parse_urls_from_txt(txt_path)
+            if not items:
+                await editable.edit("**📄 No URLs in file**")
+                try: os.remove(txt_path)
+                except: pass
+                return
+            await editable.edit(f"**✅ {len(items)} URLs found**")
+            await process_direct_txt(client, message, txt_path, user_id)
+            try: os.remove(txt_path)
+            except: pass
+        except Exception as e:
+            logger.exception("TXT auto error:")
+            try: await editable.edit(f"**Error:** `{e}`")
+            except: pass
