@@ -1,4 +1,4 @@
-# two.py - Classplus full working version
+# two.py - Classplus full working version with rate limit protection
 import asyncio
 import json
 import logging
@@ -17,6 +17,8 @@ logger = logging.getLogger(__name__)
 SEMAPHORE = asyncio.Semaphore(15)
 DEFAULT_API = "https://api.classplusapp.com"
 MAX_UPLOAD_MB = 2048
+VIDEO_DELAY = 2.0          # 2s between each jw-signed-url call
+VIDEO_RETRY_DELAY = 3.0    # 3s between retry attempts
 
 
 class ProcessCancelledException(Exception):
@@ -131,47 +133,66 @@ async def api_call(session, url, headers=None, data=None, method="GET"):
 
 
 async def get_signed_video_url(session, headers, content_hash_id, title=""):
+    """Get signed .m3u8 URL with rate-limit protection."""
     if not content_hash_id:
         logger.warning(f"[VIDEO] No contentHashId: {title[:60]}")
         return None
+
     enc = urllib.parse.quote(content_hash_id, safe="")
     url = f"{DEFAULT_API}/cams/uploader/video/jw-signed-url?contentId={enc}"
 
-    try:
-        async with session.get(url, headers=headers) as r:
-            status_code = r.status
-            text = await r.text()
+    # ⚡ Rate limit protection — delay before request
+    await asyncio.sleep(VIDEO_DELAY)
 
-        logger.info(f"[VIDEO] {title[:50]} → status={status_code} len={len(text)}")
-        logger.info(f"[VIDEO] BODY: {text[:500]}")
-
-        if status_code != 200:
-            logger.warning(f"[VIDEO] Bad status {status_code}: {text[:200]}")
-            return None
-
+    for attempt in range(3):
         try:
-            data = json.loads(text)
-        except json.JSONDecodeError as e:
-            logger.warning(f"[VIDEO] JSON fail: {e}")
+            async with session.get(url, headers=headers) as r:
+                status_code = r.status
+                text = await r.text()
+
+            logger.info(f"[VIDEO] {title[:50]} → status={status_code} len={len(text)} "
+                        f"(attempt {attempt + 1}/3)")
+            logger.info(f"[VIDEO] BODY: {text[:300]}")
+
+            if status_code == 200:
+                try:
+                    data = json.loads(text)
+                except json.JSONDecodeError:
+                    logger.warning(f"[VIDEO] JSON fail")
+                    await asyncio.sleep(VIDEO_RETRY_DELAY)
+                    continue
+
+                signed = data.get("url") or data.get("signedUrl")
+                if not signed and isinstance(data.get("data"), dict):
+                    signed = data["data"].get("url") or data["data"].get("signedUrl")
+                if isinstance(data.get("data"), str) and data["data"].startswith("http"):
+                    signed = data["data"]
+
+                if signed:
+                    logger.info(f"[VIDEO] ✅ {title[:50]}: {signed[:80]}...")
+                    return signed
+
+                logger.warning(f"[VIDEO] ❌ No URL in response: {str(data)[:200]}")
+                await asyncio.sleep(VIDEO_RETRY_DELAY)
+                continue
+
+            # Status 500 — likely rate limit
+            if status_code == 500:
+                wait = VIDEO_RETRY_DELAY * (attempt + 1)  # 3s, 6s, 9s
+                logger.warning(f"[VIDEO] 500 rate limit, waiting {wait}s before retry")
+                await asyncio.sleep(wait)
+                continue
+
+            # Other error (401, 403, etc.) — don't retry
+            logger.warning(f"[VIDEO] Bad status {status_code}, skipping")
             return None
 
-        signed = data.get("url") or data.get("signedUrl")
-        if not signed and isinstance(data.get("data"), dict):
-            signed = data["data"].get("url") or data["data"].get("signedUrl")
-        if not signed and isinstance(data.get("result"), dict):
-            signed = data["result"].get("url")
-        if isinstance(data.get("data"), str) and data["data"].startswith("http"):
-            signed = data["data"]
+        except Exception as e:
+            logger.exception(f"[VIDEO] Exception (attempt {attempt + 1}/3): {e}")
+            await asyncio.sleep(VIDEO_RETRY_DELAY)
 
-        if signed:
-            logger.info(f"[VIDEO] ✅ {title[:50]}: {signed[:80]}...")
-            return signed
-
-        logger.warning(f"[VIDEO] ❌ No URL in response: {str(data)[:300]}")
-        return None
-    except Exception as e:
-        logger.exception(f"[VIDEO] Exception for {title[:50]}: {e}")
-        return None
+    logger.warning(f"[VIDEO] ❌ Failed after 3 attempts: {title[:60]}")
+    return None
 
 
 async def fetch_folder_content(session, headers, course_id, folder_id):
@@ -326,7 +347,8 @@ async def process_cpwp(bot, m, user_id):
                 logger.info(f"Root content: {len(root)} items")
                 await status(editable, f"Extracting `{course_id}`",
                              1, 2, start_time,
-                             f"Walking {len(root)} root items...")
+                             f"Walking {len(root)} root items "
+                             f"(rate-limit safe: ~2s/video)...")
                 await walk_content(
                     session, headers, course_id, root, "", all_items)
 
@@ -450,4 +472,4 @@ def register_cpwp_handlers(bot: Client):
         await cb.answer()
         asyncio.create_task(
             process_cpwp(client, cb.message, cb.from_user.id)
-                        )
+                              )
