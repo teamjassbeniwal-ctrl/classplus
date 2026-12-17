@@ -1,4 +1,4 @@
-# two.py - Classplus with adaptive rate limit handling
+# two.py - Classplus with full status logging
 import asyncio
 import json
 import logging
@@ -17,12 +17,7 @@ logger = logging.getLogger(__name__)
 SEMAPHORE = asyncio.Semaphore(5)
 DEFAULT_API = "https://api.classplusapp.com"
 MAX_UPLOAD_MB = 2048
-
-# Rate limit config
-BASE_DELAY = 2.0           # normal delay between videos
-BATCH_DELAY = 5.0          # extra delay every 10 videos
-RATE_LIMIT_WAIT = 30.0     # wait when 500 hit
-MAX_CONSECUTIVE_500 = 3    # after 3 consecutive 500 → long wait
+BASE_DELAY = 2.0
 
 
 class ProcessCancelledException(Exception):
@@ -45,17 +40,14 @@ def parse_range(range_str, total):
     else:
         start = int(range_str) - 1
         end = start + 1
-    start = max(0, start)
-    end = min(total, end)
-    return start, end
+    return max(0, start), min(total, end)
 
 
 async def prompt(bot, m, editable, text, user_id):
     r = await ask_user(
         bot, m, editable,
         text + "\n\n<blockquote>❌ **/cancel to abort**</blockquote>",
-        user_id,
-    )
+        user_id)
     if r is None or r.strip().lower() == "/cancel":
         await editable.edit("**Cancelled ❌**")
         raise ProcessCancelledException()
@@ -70,8 +62,7 @@ async def status(editable, task, cur, total, start, activity):
             f"<blockquote>⚙️ **{task}**</blockquote>\n\n"
             f"📊 [{b}] `{pct:.1f}%` ({cur}/{total})\n"
             f"📌 {activity}\n"
-            f"⏱️ `{fmt_time(time.time() - start)}`"
-        )
+            f"⏱️ `{fmt_time(time.time() - start)}`")
     except Exception:
         pass
 
@@ -139,74 +130,65 @@ async def api_call(session, url, headers=None, data=None, method="GET"):
 
 async def get_signed_video_url(session, token, content_hash_id, item,
                                 title="", org_id="771331", rate_state=None):
-    """Get signed .m3u8 URL with adaptive rate limit."""
     if not content_hash_id:
         return None
-
     if rate_state is None:
-        rate_state = {"consecutive_500": 0, "total_200": 0, "total_500": 0,
-                      "total_skipped": 0}
+        rate_state = {"total_200": 0, "total_500": 0, "total_other": 0}
 
-    # Extra delay every 10 videos
-    if rate_state["total_200"] > 0 and rate_state["total_200"] % 10 == 0:
-        logger.info(f"[RATE] Batch delay {BATCH_DELAY}s after "
-                    f"{rate_state['total_200']} videos")
-        await asyncio.sleep(BATCH_DELAY)
-    else:
-        await asyncio.sleep(BASE_DELAY)
+    await asyncio.sleep(BASE_DELAY)
 
     enc = urllib.parse.quote(content_hash_id, safe="")
     url = f"{DEFAULT_API}/cams/uploader/video/jw-signed-url?contentId={enc}"
 
-    for attempt in range(2):
-        try:
-            async with session.get(url, headers=web_headers(token)) as r:
-                status_code = r.status
-                text = await r.text()
+    try:
+        async with session.get(url, headers=web_headers(token)) as r:
+            status_code = r.status
+            text = await r.text()
 
-            if status_code == 200:
-                try:
-                    data = json.loads(text)
-                except json.JSONDecodeError:
-                    await asyncio.sleep(2)
-                    continue
+        logger.info(f"[STATUS] {status_code} | {title[:40]} | body={text[:150]}")
 
-                signed = data.get("url") or data.get("signedUrl")
-                if not signed and isinstance(data.get("data"), dict):
-                    signed = data["data"].get("url")
-                if signed:
-                    rate_state["consecutive_500"] = 0
-                    rate_state["total_200"] += 1
-                    logger.info(f"[VIDEO-CID] ✅ {title[:40]} "
-                                f"(#{rate_state['total_200']})")
-                    return signed
+        if status_code == 200:
+            try:
+                data = json.loads(text)
+            except json.JSONDecodeError:
+                logger.warning(f"[BAD-JSON] {title[:40]}")
+                return None
+            signed = data.get("url") or data.get("signedUrl")
+            if not signed and isinstance(data.get("data"), dict):
+                signed = data["data"].get("url")
+            if signed:
+                rate_state["total_200"] += 1
+                logger.info(f"[VIDEO-CID] ✅ {title[:40]} (#{rate_state['total_200']})")
+                return signed
+            logger.warning(f"[NO-URL] {title[:40]} | keys={list(data.keys())}")
+            return None
 
-            # 500 → rate limit
-            if status_code == 500:
-                rate_state["consecutive_500"] += 1
-                rate_state["total_500"] += 1
-                logger.warning(f"[RATE] 500 #{rate_state['consecutive_500']} "
-                               f"— waiting {RATE_LIMIT_WAIT}s")
-                await asyncio.sleep(RATE_LIMIT_WAIT)
+        if status_code == 401:
+            logger.error(f"🔴 [401-UNAUTHORIZED] Token invalid/expired")
+            return None
 
-                # If 3 consecutive 500 → longer wait
-                if rate_state["consecutive_500"] >= MAX_CONSECUTIVE_500:
-                    logger.warning(f"[RATE] {MAX_CONSECUTIVE_500} consecutive "
-                                   f"500 — waiting 60s")
-                    await asyncio.sleep(60)
-                    rate_state["consecutive_500"] = 0
-                continue
+        if status_code == 403:
+            logger.error(f"🔴 [403-FORBIDDEN] IP/account flagged")
+            return None
 
-            # Other status → skip
-            break
+        if status_code == 429:
+            logger.warning(f"[429-RATE] Too many requests")
+            await asyncio.sleep(60)
+            return None
 
-        except Exception as e:
-            logger.debug(f"[VIDEO-CID] Exception: {e}")
-            await asyncio.sleep(3)
+        if status_code == 500:
+            rate_state["total_500"] += 1
+            logger.warning(f"[500] #{rate_state['total_500']} — wait 30s")
+            await asyncio.sleep(30)
+            return None
 
-    rate_state["total_skipped"] += 1
-    logger.warning(f"[VIDEO] ❌ Skipped: {title[:40]}")
-    return None
+        rate_state["total_other"] += 1
+        logger.warning(f"[{status_code}] {title[:40]}")
+        return None
+
+    except Exception as e:
+        logger.exception(f"[EXC] {title[:40]}: {e}")
+        return None
 
 
 async def fetch_folder_content(session, headers, course_id, folder_id):
@@ -226,8 +208,7 @@ async def fetch_folder_content(session, headers, course_id, folder_id):
 
 
 async def fetch_root_content(session, headers, course_id):
-    url = (f"{DEFAULT_API}/v2/course/content/get"
-           f"?courseId={course_id}&storeContentEvent=false")
+    url = f"{DEFAULT_API}/v2/course/content/get?courseId={course_id}&storeContentEvent=false"
     r = await api_call(session, url, headers=headers)
     if not r:
         return []
@@ -244,8 +225,7 @@ async def fetch_root_content(session, headers, course_id):
 async def walk_content(session, token, course_id, items, prefix, all_items,
                        org_id="771331", rate_state=None):
     if rate_state is None:
-        rate_state = {"consecutive_500": 0, "total_200": 0, "total_500": 0,
-                      "total_skipped": 0}
+        rate_state = {"total_200": 0, "total_500": 0, "total_other": 0}
     headers = web_headers(token)
     for item in items:
         if not isinstance(item, dict):
@@ -358,38 +338,38 @@ async def process_cpwp(bot, m, user_id):
                          "Fetching root content...")
 
             all_items = []
-            rate_state = {"consecutive_500": 0, "total_200": 0, "total_500": 0,
-                          "total_skipped": 0}
+            rate_state = {"total_200": 0, "total_500": 0, "total_other": 0}
 
             root = await fetch_root_content(session, headers, course_id)
             if root:
                 logger.info(f"Root content: {len(root)} items")
                 await status(editable, f"Extracting `{course_id}`", 1, 2, start_time,
-                             f"Walking {len(root)} root items "
-                             f"(rate-limit safe: ~2s/video)...")
+                             f"Walking {len(root)} root items...")
                 await walk_content(session, token, course_id, root, "",
                                    all_items, org_id=org_id, rate_state=rate_state)
 
-            # Summary
             logger.info(
-                f"[RATE] Total 200: {rate_state['total_200']}, "
-                f"500: {rate_state['total_500']}, "
-                f"skipped: {rate_state['total_skipped']}")
+                f"[SUMMARY] 200={rate_state['total_200']} "
+                f"500={rate_state['total_500']} "
+                f"other={rate_state['total_other']}")
 
             if not all_items:
                 await editable.edit(
-                    "**No content found ❌**\n"
-                    f"Rate limit hit — {rate_state['total_500']} videos 500\n"
-                    "Try again after 10 minutes.")
+                    "**No content found ❌**\n\n"
+                    f"📊 Status summary:\n"
+                    f"• 200 OK: `{rate_state['total_200']}`\n"
+                    f"• 500 error: `{rate_state['total_500']}`\n"
+                    f"• Other: `{rate_state['total_other']}`\n\n"
+                    "<blockquote>Logs me `[STATUS]` lines check karo</blockquote>")
                 return
 
             videos = sum(1 for _, _, k in all_items if k == "video")
             pdfs = sum(1 for _, _, k in all_items if k == "pdf")
             total = len(all_items)
             extra = ""
-            if rate_state["total_500"] > 0:
-                extra = (f"\n⚠️ **{rate_state['total_500']} videos rate-limited** "
-                         f"— try later")
+            if rate_state["total_500"] > 0 or rate_state["total_other"] > 0:
+                extra = (f"\n⚠️ Rate limit: 500={rate_state['total_500']} "
+                         f"other={rate_state['total_other']}")
 
             choice = await prompt(
                 bot, m, editable,
