@@ -7,7 +7,7 @@ from pyromod import listen  # noqa: F401
 
 from config import api_id, api_hash, bot_token
 from one import register_pwwp_handlers
-from two import register_cpwp_handlers
+from two import register_cpwp_handlers, register_direct_dl_handlers
 from three import register_appxwp_handlers
 from bulk_txt import register_bulk_handler
 
@@ -91,6 +91,7 @@ async def help(bot: Client, message: Message):
 
 register_pwwp_handlers(bot)
 register_cpwp_handlers(bot)
+register_direct_dl_handlers(bot)
 register_appxwp_handlers(bot)
 register_bulk_handler(bot)
 
