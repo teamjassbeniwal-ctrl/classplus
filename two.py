@@ -1,4 +1,4 @@
-# two.py - Classplus full working version (mobile headers + url param)
+# two.py - Classplus full working version
 import asyncio
 import json
 import logging
@@ -17,8 +17,8 @@ logger = logging.getLogger(__name__)
 SEMAPHORE = asyncio.Semaphore(15)
 DEFAULT_API = "https://api.classplusapp.com"
 MAX_UPLOAD_MB = 2048
-VIDEO_DELAY = 2.0
-VIDEO_RETRY_DELAY = 3.0
+VIDEO_DELAY = 1.5
+VIDEO_RETRY_DELAY = 2.0
 
 
 class ProcessCancelledException(Exception):
@@ -75,6 +75,7 @@ async def status(editable, task, cur, total, start, activity):
 def web_headers(token):
     return {
         "accept": "application/json, text/plain, */*",
+        "accept-encoding": "gzip, deflate, br, zstd",
         "accept-language": "en",
         "api-version": "52",
         "device-id": "157",
@@ -95,7 +96,6 @@ def web_headers(token):
 
 
 def mobile_headers(token):
-    """Mobile app headers — required for jw-signed-url endpoint."""
     return {
         "Host": "api.classplusapp.com",
         "x-access-token": token,
@@ -146,28 +146,25 @@ async def api_call(session, url, headers=None, data=None, method="GET"):
     return None
 
 
-def build_video_urls(item):
-    """Construct possible video URLs from thumbnailUrl and vidKey."""
+def build_video_urls(item, org_id="771331"):
     urls = []
     thumbnail = item.get("thumbnailUrl") or ""
     vid_key = item.get("vidKey") or ""
-
     if thumbnail:
-        base = thumbnail.rsplit("/", 1)[0]  # remove thumbnail.png
-        # Try /media/ and /azure/media/
-        urls.append(base + "/master.m3u8")
-        urls.append(base.replace("/media/", "/azure/media/") + "/master.m3u8")
-        urls.append(base + "/playlist.m3u8")
-        urls.append(base.replace("/media/", "/azure/media/") + "/playlist.m3u8")
-
+        base = thumbnail.rsplit("/", 1)[0]
+        for prefix in ["/media/", "/azure/media/"]:
+            replaced = base.replace("/media/", prefix)
+            for q in ["720", "480", "240"]:
+                urls.append(f"{replaced}/{q}/{q}p.m3u8")
+            urls.append(f"{replaced}/master.m3u8")
     if vid_key:
-        # Try direct CDN patterns
-        urls.append(f"https://akamai-cdn.classplusapp.com/azure/media/771331/cc/{vid_key}-z0/master.m3u8")
-        urls.append(f"https://akamai-cdn.classplusapp.com/media/771331/cc/{vid_key}-z0/master.m3u8")
-
-    # Deduplicate
-    seen = set()
-    unique = []
+        for suffix in ["-nx", "-z0", "-g4", ""]:
+            for prefix in ["media", "azure/media"]:
+                for q in ["720", "480", "240"]:
+                    urls.append(
+                        f"https://akamai-cdn.classplusapp.com/{prefix}/{org_id}/cc/"
+                        f"{vid_key}{suffix}/{q}/{q}p.m3u8")
+    seen, unique = set(), []
     for u in urls:
         if u not in seen:
             seen.add(u)
@@ -175,93 +172,91 @@ def build_video_urls(item):
     return unique
 
 
-async def get_signed_video_url(session, token, content_hash_id, item, title=""):
-    """Get signed .m3u8 URL — tries mobile headers + url param first (cpdown approach)."""
-    # ⚡ Rate limit protection
+async def try_direct_url(session, candidate_url, title=""):
+    try:
+        async with session.head(candidate_url, allow_redirects=True,
+                                timeout=aiohttp.ClientTimeout(total=15)) as r:
+            logger.info(f"[DIRECT] {title[:40]} → status={r.status}")
+            if r.status == 200:
+                return candidate_url
+    except Exception:
+        pass
+    return None
+
+
+async def get_signed_video_url(session, token, content_hash_id, item,
+                                title="", org_id="771331"):
+    """Strategy 1: ?contentId= + web headers (browser approach)."""
     await asyncio.sleep(VIDEO_DELAY)
 
-    # ---- Approach 1: ?url= with mobile headers (cpdown way) ----
-    video_urls = build_video_urls(item)
-    for raw_url in video_urls:
-        enc = urllib.parse.quote(raw_url, safe="")
-        url = f"{DEFAULT_API}/cams/uploader/video/jw-signed-url?url={enc}"
-
-        for attempt in range(2):
-            try:
-                async with session.get(url, headers=mobile_headers(token)) as r:
-                    status_code = r.status
-                    text = await r.text()
-
-                logger.info(f"[VIDEO-URL] {title[:40]} → status={status_code} "
-                            f"len={len(text)} (attempt {attempt + 1}/2)")
-
-                if status_code == 200:
-                    try:
-                        data = json.loads(text)
-                    except json.JSONDecodeError:
-                        logger.warning(f"[VIDEO-URL] JSON fail")
-                        await asyncio.sleep(VIDEO_RETRY_DELAY)
-                        continue
-
-                    signed = data.get("url") or data.get("signedUrl")
-                    if not signed and isinstance(data.get("data"), dict):
-                        signed = data["data"].get("url")
-                    if signed:
-                        logger.info(f"[VIDEO-URL] ✅ {title[:40]}: {signed[:80]}...")
-                        return signed
-
-                # 500 — retry
-                if status_code == 500:
-                    logger.warning(f"[VIDEO-URL] 500, retry...")
-                    await asyncio.sleep(VIDEO_RETRY_DELAY)
-                    continue
-
-                # Other error — try next URL
-                break
-
-            except Exception as e:
-                logger.exception(f"[VIDEO-URL] Exception: {e}")
-                await asyncio.sleep(VIDEO_RETRY_DELAY)
-
-    # ---- Approach 2: ?contentId= with web headers (fallback) ----
     if content_hash_id:
         enc = urllib.parse.quote(content_hash_id, safe="")
         url = f"{DEFAULT_API}/cams/uploader/video/jw-signed-url?contentId={enc}"
-
         for attempt in range(2):
             try:
                 async with session.get(url, headers=web_headers(token)) as r:
                     status_code = r.status
                     text = await r.text()
-
-                logger.info(f"[VIDEO-CID] {title[:40]} → status={status_code} "
-                            f"len={len(text)} (attempt {attempt + 1}/2)")
-
+                logger.info(f"[VIDEO-CID] {title[:40]} → status={status_code} len={len(text)}")
                 if status_code == 200:
                     try:
                         data = json.loads(text)
                     except json.JSONDecodeError:
                         await asyncio.sleep(VIDEO_RETRY_DELAY)
                         continue
-
                     signed = data.get("url") or data.get("signedUrl")
                     if not signed and isinstance(data.get("data"), dict):
                         signed = data["data"].get("url")
                     if signed:
                         logger.info(f"[VIDEO-CID] ✅ {title[:40]}: {signed[:80]}...")
                         return signed
-
                 if status_code == 500:
                     await asyncio.sleep(VIDEO_RETRY_DELAY)
                     continue
-
                 break
-
             except Exception as e:
-                logger.exception(f"[VIDEO-CID] Exception: {e}")
+                logger.debug(f"[VIDEO-CID] Exception: {e}")
                 await asyncio.sleep(VIDEO_RETRY_DELAY)
 
-    logger.warning(f"[VIDEO] ❌ All approaches failed: {title[:60]}")
+    # Strategy 2: ?url= + mobile headers
+    candidate_urls = build_video_urls(item, org_id)
+    for raw_url in candidate_urls[:4]:
+        enc = urllib.parse.quote(raw_url, safe="")
+        url = f"{DEFAULT_API}/cams/uploader/video/jw-signed-url?url={enc}"
+        for attempt in range(2):
+            try:
+                async with session.get(url, headers=mobile_headers(token)) as r:
+                    status_code = r.status
+                    text = await r.text()
+                logger.info(f"[VIDEO-URL] {title[:40]} → status={status_code} len={len(text)}")
+                if status_code == 200:
+                    try:
+                        data = json.loads(text)
+                    except json.JSONDecodeError:
+                        await asyncio.sleep(VIDEO_RETRY_DELAY)
+                        continue
+                    signed = data.get("url") or data.get("signedUrl")
+                    if not signed and isinstance(data.get("data"), dict):
+                        signed = data["data"].get("url")
+                    if signed:
+                        logger.info(f"[VIDEO-URL] ✅ {title[:40]}")
+                        return signed
+                if status_code == 500:
+                    await asyncio.sleep(VIDEO_RETRY_DELAY)
+                    continue
+                break
+            except Exception as e:
+                logger.debug(f"[VIDEO-URL] Exception: {e}")
+                await asyncio.sleep(VIDEO_RETRY_DELAY)
+
+    # Strategy 3: Direct URL check
+    for candidate in candidate_urls[:6]:
+        result = await try_direct_url(session, candidate, title)
+        if result:
+            logger.info(f"[DIRECT] ✅ Using direct URL for {title[:40]}")
+            return result
+
+    logger.warning(f"[VIDEO] ❌ All strategies failed: {title[:60]}")
     return None
 
 
@@ -297,7 +292,8 @@ async def fetch_root_content(session, headers, course_id):
     return []
 
 
-async def walk_content(session, token, course_id, items, prefix, all_items):
+async def walk_content(session, token, course_id, items, prefix, all_items,
+                       org_id="771331"):
     headers = web_headers(token)
     for item in items:
         if not isinstance(item, dict):
@@ -305,16 +301,12 @@ async def walk_content(session, token, course_id, items, prefix, all_items):
         name = str(item.get("name") or item.get("title") or "Untitled")
         title = (prefix + " - " if prefix else "") + name
         ct = item.get("contentType")
-
         if ct == 1:
             folder_id = item.get("id")
             if folder_id:
                 logger.info(f"Entering folder: {title} (id={folder_id})")
-                sub = await fetch_folder_content(
-                    session, headers, course_id, folder_id)
-                await walk_content(
-                    session, token, course_id, sub, title, all_items)
-
+                sub = await fetch_folder_content(session, headers, course_id, folder_id)
+                await walk_content(session, token, course_id, sub, title, all_items, org_id=org_id)
         elif ct == 2:
             if item.get("drmProtected") == 1:
                 logger.warning(f"DRM video skipped: {title}")
@@ -322,17 +314,15 @@ async def walk_content(session, token, course_id, items, prefix, all_items):
             content_hash = item.get("contentHashId")
             if content_hash or item.get("thumbnailUrl"):
                 signed = await get_signed_video_url(
-                    session, token, content_hash, item, title=title)
+                    session, token, content_hash, item, title=title, org_id=org_id)
                 if signed:
                     all_items.append((title, signed, "video"))
                     continue
             logger.warning(f"No signed URL: {title}")
-
         elif ct == 3:
             pdf_url = item.get("url")
             if pdf_url and pdf_url.startswith("http"):
                 all_items.append((title, pdf_url, "pdf"))
-
         elif ct == 4:
             continue
 
@@ -347,10 +337,8 @@ async def download_and_send(bot, m, editable, items, user_id, start_time):
             safe = re.sub(r'[^\w\s\-\.]', '_', title).strip()[:80] or f"item_{idx}"
             await status(editable, f"Download {idx}/{total}",
                          idx - 1, total, start_time, f"⬇️ `{safe}`")
-            if kind == "video":
-                local = await download_video(url, tmp, safe)
-            else:
-                local = await download_file(url, tmp, safe + ".pdf")
+            local = await (download_video(url, tmp, safe) if kind == "video"
+                           else download_file(url, tmp, safe + ".pdf"))
             if not local:
                 fail += 1
                 continue
@@ -358,24 +346,18 @@ async def download_and_send(bot, m, editable, items, user_id, start_time):
                 await editable.edit(f"⬆️ **Uploading {idx}/{total}**\n📄 `{safe}`")
             except Exception:
                 pass
-            uploaded = await upload_to_telegram(bot, m.chat.id, local,
-                                                caption=f"**{title}**")
-            if uploaded:
-                ok += 1
-            else:
-                fail += 1
+            uploaded = await upload_to_telegram(bot, m.chat.id, local, caption=f"**{title}**")
+            ok += 1 if uploaded else 0
+            fail += 0 if uploaded else 1
             try:
                 os.remove(local)
             except Exception:
                 pass
         try:
             await editable.edit(
-                f"✅ **Complete!**\n\n"
-                f"📤 Sent: `{ok}`\n"
-                f"❌ Failed: `{fail}`\n"
+                f"✅ **Complete!**\n\n📤 Sent: `{ok}`\n❌ Failed: `{fail}`\n"
                 f"⏱️ `{fmt_time(time.time() - start_time)}`\n\n"
-                f"<blockquote>Max size: 2GB (direct upload)</blockquote>"
-            )
+                f"<blockquote>Max size: 2GB (direct upload)</blockquote>")
         except Exception:
             pass
     finally:
@@ -393,50 +375,49 @@ async def process_cpwp(bot, m, user_id):
                 "<blockquote>Browser → web.classplusapp.com login → "
                 "F12 → Network → any API request → Headers → "
                 "`x-access-token` copy karo (eyJ... se shuru)</blockquote>",
-                user_id,
-            )
+                user_id)
             token = token.strip()
+
+            org_id = "771331"
+            try:
+                import base64 as _b64
+                parts = token.split(".")
+                if len(parts) >= 2:
+                    pad = parts[1] + "=" * (-len(parts[1]) % 4)
+                    payload = json.loads(_b64.urlsafe_b64decode(pad).decode())
+                    org_id = str(payload.get("orgId", "771331"))
+                    logger.info(f"Token decoded: orgId={org_id}")
+            except Exception:
+                pass
 
             course_id = await prompt(
                 bot, m, editable,
                 "**Enter Course ID**\n\n"
                 "<blockquote>URL me: `web.classplusapp.com/store/course/872509/...` "
                 "→ Course ID = `872509`</blockquote>",
-                user_id,
-            )
+                user_id)
             course_id = course_id.strip()
 
             headers = web_headers(token)
             start_time = time.time()
-
-            await status(editable, f"Extracting `{course_id}`",
-                         0, 1, start_time, "Fetching root content...")
+            await status(editable, f"Extracting `{course_id}`", 0, 1, start_time, "Fetching root content...")
 
             all_items = []
             root = await fetch_root_content(session, headers, course_id)
             if root:
                 logger.info(f"Root content: {len(root)} items")
-                await status(editable, f"Extracting `{course_id}`",
-                             1, 2, start_time,
-                             f"Walking {len(root)} root items...")
-                await walk_content(
-                    session, token, course_id, root, "", all_items)
+                await status(editable, f"Extracting `{course_id}`", 1, 2, start_time,
+                             f"Walking {len(root)} root items (orgId={org_id})...")
+                await walk_content(session, token, course_id, root, "", all_items, org_id=org_id)
 
             if not all_items:
-                await editable.edit(
-                    "**No content found ❌**\n"
-                    "Course empty ya token expired."
-                )
+                await editable.edit("**No content found ❌**\nCourse empty ya token expired.")
                 return
 
             videos = sum(1 for _, _, k in all_items if k == "video")
             pdfs = sum(1 for _, _, k in all_items if k == "pdf")
             total = len(all_items)
-
-            extra = ""
-            if videos == 0:
-                extra = ("\n⚠️ **No videos found** — "
-                         "jw-signed-url failing. Logs check karo.")
+            extra = "\n⚠️ **No videos found**" if videos == 0 else ""
 
             choice = await prompt(
                 bot, m, editable,
@@ -446,21 +427,17 @@ async def process_cpwp(bot, m, user_id):
                 f"**1.** 📥 Download & send (all)\n"
                 f"**2.** 📝 Only .txt links\n"
                 f"**3.** 📄 TXT se range download (1-10, 23-66...)",
-                user_id,
-            )
+                user_id)
 
             if choice == "1":
-                await download_and_send(bot, m, editable, all_items,
-                                        user_id, start_time)
-
+                await download_and_send(bot, m, editable, all_items, user_id, start_time)
             elif choice == "2":
                 safe_cname = re.sub(r'[^\w\-]', '_', f"course_{course_id}")[:40]
                 txt = f"{user_id}_{safe_cname}.txt"
                 with open(txt, "w", encoding="utf-8") as f:
                     for t, u, _ in all_items:
                         f.write(f"{t}: {u}\n")
-                await m.reply_document(
-                    txt, caption=f"**Course {course_id}**\n{total} links")
+                await m.reply_document(txt, caption=f"**Course {course_id}**\n{total} links")
                 try:
                     os.remove(txt)
                 except Exception:
@@ -469,7 +446,6 @@ async def process_cpwp(bot, m, user_id):
                     await editable.delete()
                 except Exception:
                     pass
-
             elif choice == "3":
                 safe_cname = re.sub(r'[^\w\-]', '_', f"course_{course_id}")[:40]
                 txt = f"{user_id}_{safe_cname}.txt"
@@ -479,53 +455,33 @@ async def process_cpwp(bot, m, user_id):
                 await m.reply_document(
                     txt,
                     caption=f"**Course {course_id}**\n{total} links\n\n"
-                            f"<blockquote>Range bhejo (jaise `1-10` ya `23-66`)</blockquote>",
-                )
+                            f"<blockquote>Range bhejo (jaise `1-10` ya `23-66`)</blockquote>")
                 try:
                     os.remove(txt)
                 except Exception:
                     pass
-
                 range_str = await prompt(
                     bot, m, editable,
-                    f"**Range bhejo** (1-{total})\n\n"
-                    f"Examples:\n"
-                    f"• `1-10` → pehle 10 files\n"
-                    f"• `23-66` → 23 se 66 tak\n"
-                    f"• `5` → sirf 5th file\n"
-                    f"• `1-{total}` → saari files",
-                    user_id,
-                )
+                    f"**Range bhejo** (1-{total})\n\nExamples:\n"
+                    f"• `1-10` → pehle 10 files\n• `23-66` → 23 se 66 tak\n"
+                    f"• `5` → sirf 5th file\n• `1-{total}` → saari files",
+                    user_id)
                 try:
                     start, end = parse_range(range_str, total)
                 except (ValueError, IndexError):
-                    await editable.edit(
-                        "**❌ Galat range format**\n"
-                        "Example: `1-10` ya `23-66`"
-                    )
+                    await editable.edit("**❌ Galat range format**\nExample: `1-10` ya `23-66`")
                     return
-
                 if start >= end:
-                    await editable.edit(
-                        f"**❌ Empty range**\n"
-                        f"`{range_str}` → koi file nahi\n"
-                        f"Valid: `1-{total}`"
-                    )
+                    await editable.edit(f"**❌ Empty range**\n`{range_str}` → koi file nahi\nValid: `1-{total}`")
                     return
-
                 selected = all_items[start:end]
                 await editable.edit(
                     f"**📥 Downloading {len(selected)} files**\n\n"
                     f"📊 **Range:** `{start + 1}-{end}` / `{total}`\n"
-                    f"⏱️ `{fmt_time(time.time() - start_time)}`"
-                )
-                await download_and_send(
-                    bot, m, editable, selected,
-                    user_id, start_time)
-
+                    f"⏱️ `{fmt_time(time.time() - start_time)}`")
+                await download_and_send(bot, m, editable, selected, user_id, start_time)
             else:
                 await editable.edit("**❌ Invalid choice. Send 1, 2, or 3.**")
-
     except ProcessCancelledException:
         pass
     except Exception as e:
@@ -540,6 +496,4 @@ def register_cpwp_handlers(bot: Client):
     @bot.on_callback_query(filters.regex("^cpwp$"))
     async def cpwp_cb(client: Client, cb):
         await cb.answer()
-        asyncio.create_task(
-            process_cpwp(client, cb.message, cb.from_user.id)
-)
+        asyncio.create_task(process_cpwp(client, cb.message, cb.from_user.id))
