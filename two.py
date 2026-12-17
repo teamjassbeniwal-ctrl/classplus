@@ -1,4 +1,4 @@
-# two.py - Classplus full working version
+# two.py - Classplus with adaptive rate limit handling
 import asyncio
 import json
 import logging
@@ -14,11 +14,15 @@ from helpers import ask_user
 from video_utils import download_video, download_file, upload_to_telegram
 
 logger = logging.getLogger(__name__)
-SEMAPHORE = asyncio.Semaphore(15)
+SEMAPHORE = asyncio.Semaphore(5)
 DEFAULT_API = "https://api.classplusapp.com"
 MAX_UPLOAD_MB = 2048
-VIDEO_DELAY = 1.5
-VIDEO_RETRY_DELAY = 2.0
+
+# Rate limit config
+BASE_DELAY = 2.0           # normal delay between videos
+BATCH_DELAY = 5.0          # extra delay every 10 videos
+RATE_LIMIT_WAIT = 30.0     # wait when 500 hit
+MAX_CONSECUTIVE_500 = 3    # after 3 consecutive 500 → long wait
 
 
 class ProcessCancelledException(Exception):
@@ -95,19 +99,6 @@ def web_headers(token):
     }
 
 
-def mobile_headers(token):
-    return {
-        "Host": "api.classplusapp.com",
-        "x-access-token": token,
-        "user-agent": "Mobile-Android",
-        "app-version": "1.4.37.1",
-        "api-version": "18",
-        "device-id": "5d0d17ac8b3c9f51",
-        "device-details": "2848b866799971ca_2848b8667a33216c_SDK-30",
-        "accept-encoding": "gzip",
-    }
-
-
 async def api_call(session, url, headers=None, data=None, method="GET"):
     async with SEMAPHORE:
         for attempt in range(3):
@@ -146,117 +137,75 @@ async def api_call(session, url, headers=None, data=None, method="GET"):
     return None
 
 
-def build_video_urls(item, org_id="771331"):
-    urls = []
-    thumbnail = item.get("thumbnailUrl") or ""
-    vid_key = item.get("vidKey") or ""
-    if thumbnail:
-        base = thumbnail.rsplit("/", 1)[0]
-        for prefix in ["/media/", "/azure/media/"]:
-            replaced = base.replace("/media/", prefix)
-            for q in ["720", "480", "240"]:
-                urls.append(f"{replaced}/{q}/{q}p.m3u8")
-            urls.append(f"{replaced}/master.m3u8")
-    if vid_key:
-        for suffix in ["-nx", "-z0", "-g4", ""]:
-            for prefix in ["media", "azure/media"]:
-                for q in ["720", "480", "240"]:
-                    urls.append(
-                        f"https://akamai-cdn.classplusapp.com/{prefix}/{org_id}/cc/"
-                        f"{vid_key}{suffix}/{q}/{q}p.m3u8")
-    seen, unique = set(), []
-    for u in urls:
-        if u not in seen:
-            seen.add(u)
-            unique.append(u)
-    return unique
-
-
-async def try_direct_url(session, candidate_url, title=""):
-    try:
-        async with session.head(candidate_url, allow_redirects=True,
-                                timeout=aiohttp.ClientTimeout(total=15)) as r:
-            logger.info(f"[DIRECT] {title[:40]} → status={r.status}")
-            if r.status == 200:
-                return candidate_url
-    except Exception:
-        pass
-    return None
-
-
 async def get_signed_video_url(session, token, content_hash_id, item,
-                                title="", org_id="771331"):
-    """Strategy 1: ?contentId= + web headers (browser approach)."""
-    await asyncio.sleep(VIDEO_DELAY)
+                                title="", org_id="771331", rate_state=None):
+    """Get signed .m3u8 URL with adaptive rate limit."""
+    if not content_hash_id:
+        return None
 
-    if content_hash_id:
-        enc = urllib.parse.quote(content_hash_id, safe="")
-        url = f"{DEFAULT_API}/cams/uploader/video/jw-signed-url?contentId={enc}"
-        for attempt in range(2):
-            try:
-                async with session.get(url, headers=web_headers(token)) as r:
-                    status_code = r.status
-                    text = await r.text()
-                logger.info(f"[VIDEO-CID] {title[:40]} → status={status_code} len={len(text)}")
-                if status_code == 200:
-                    try:
-                        data = json.loads(text)
-                    except json.JSONDecodeError:
-                        await asyncio.sleep(VIDEO_RETRY_DELAY)
-                        continue
-                    signed = data.get("url") or data.get("signedUrl")
-                    if not signed and isinstance(data.get("data"), dict):
-                        signed = data["data"].get("url")
-                    if signed:
-                        logger.info(f"[VIDEO-CID] ✅ {title[:40]}: {signed[:80]}...")
-                        return signed
-                if status_code == 500:
-                    await asyncio.sleep(VIDEO_RETRY_DELAY)
+    if rate_state is None:
+        rate_state = {"consecutive_500": 0, "total_200": 0, "total_500": 0,
+                      "total_skipped": 0}
+
+    # Extra delay every 10 videos
+    if rate_state["total_200"] > 0 and rate_state["total_200"] % 10 == 0:
+        logger.info(f"[RATE] Batch delay {BATCH_DELAY}s after "
+                    f"{rate_state['total_200']} videos")
+        await asyncio.sleep(BATCH_DELAY)
+    else:
+        await asyncio.sleep(BASE_DELAY)
+
+    enc = urllib.parse.quote(content_hash_id, safe="")
+    url = f"{DEFAULT_API}/cams/uploader/video/jw-signed-url?contentId={enc}"
+
+    for attempt in range(2):
+        try:
+            async with session.get(url, headers=web_headers(token)) as r:
+                status_code = r.status
+                text = await r.text()
+
+            if status_code == 200:
+                try:
+                    data = json.loads(text)
+                except json.JSONDecodeError:
+                    await asyncio.sleep(2)
                     continue
-                break
-            except Exception as e:
-                logger.debug(f"[VIDEO-CID] Exception: {e}")
-                await asyncio.sleep(VIDEO_RETRY_DELAY)
 
-    # Strategy 2: ?url= + mobile headers
-    candidate_urls = build_video_urls(item, org_id)
-    for raw_url in candidate_urls[:4]:
-        enc = urllib.parse.quote(raw_url, safe="")
-        url = f"{DEFAULT_API}/cams/uploader/video/jw-signed-url?url={enc}"
-        for attempt in range(2):
-            try:
-                async with session.get(url, headers=mobile_headers(token)) as r:
-                    status_code = r.status
-                    text = await r.text()
-                logger.info(f"[VIDEO-URL] {title[:40]} → status={status_code} len={len(text)}")
-                if status_code == 200:
-                    try:
-                        data = json.loads(text)
-                    except json.JSONDecodeError:
-                        await asyncio.sleep(VIDEO_RETRY_DELAY)
-                        continue
-                    signed = data.get("url") or data.get("signedUrl")
-                    if not signed and isinstance(data.get("data"), dict):
-                        signed = data["data"].get("url")
-                    if signed:
-                        logger.info(f"[VIDEO-URL] ✅ {title[:40]}")
-                        return signed
-                if status_code == 500:
-                    await asyncio.sleep(VIDEO_RETRY_DELAY)
-                    continue
-                break
-            except Exception as e:
-                logger.debug(f"[VIDEO-URL] Exception: {e}")
-                await asyncio.sleep(VIDEO_RETRY_DELAY)
+                signed = data.get("url") or data.get("signedUrl")
+                if not signed and isinstance(data.get("data"), dict):
+                    signed = data["data"].get("url")
+                if signed:
+                    rate_state["consecutive_500"] = 0
+                    rate_state["total_200"] += 1
+                    logger.info(f"[VIDEO-CID] ✅ {title[:40]} "
+                                f"(#{rate_state['total_200']})")
+                    return signed
 
-    # Strategy 3: Direct URL check
-    for candidate in candidate_urls[:6]:
-        result = await try_direct_url(session, candidate, title)
-        if result:
-            logger.info(f"[DIRECT] ✅ Using direct URL for {title[:40]}")
-            return result
+            # 500 → rate limit
+            if status_code == 500:
+                rate_state["consecutive_500"] += 1
+                rate_state["total_500"] += 1
+                logger.warning(f"[RATE] 500 #{rate_state['consecutive_500']} "
+                               f"— waiting {RATE_LIMIT_WAIT}s")
+                await asyncio.sleep(RATE_LIMIT_WAIT)
 
-    logger.warning(f"[VIDEO] ❌ All strategies failed: {title[:60]}")
+                # If 3 consecutive 500 → longer wait
+                if rate_state["consecutive_500"] >= MAX_CONSECUTIVE_500:
+                    logger.warning(f"[RATE] {MAX_CONSECUTIVE_500} consecutive "
+                                   f"500 — waiting 60s")
+                    await asyncio.sleep(60)
+                    rate_state["consecutive_500"] = 0
+                continue
+
+            # Other status → skip
+            break
+
+        except Exception as e:
+            logger.debug(f"[VIDEO-CID] Exception: {e}")
+            await asyncio.sleep(3)
+
+    rate_state["total_skipped"] += 1
+    logger.warning(f"[VIDEO] ❌ Skipped: {title[:40]}")
     return None
 
 
@@ -293,7 +242,10 @@ async def fetch_root_content(session, headers, course_id):
 
 
 async def walk_content(session, token, course_id, items, prefix, all_items,
-                       org_id="771331"):
+                       org_id="771331", rate_state=None):
+    if rate_state is None:
+        rate_state = {"consecutive_500": 0, "total_200": 0, "total_500": 0,
+                      "total_skipped": 0}
     headers = web_headers(token)
     for item in items:
         if not isinstance(item, dict):
@@ -306,15 +258,17 @@ async def walk_content(session, token, course_id, items, prefix, all_items,
             if folder_id:
                 logger.info(f"Entering folder: {title} (id={folder_id})")
                 sub = await fetch_folder_content(session, headers, course_id, folder_id)
-                await walk_content(session, token, course_id, sub, title, all_items, org_id=org_id)
+                await walk_content(session, token, course_id, sub, title,
+                                   all_items, org_id=org_id, rate_state=rate_state)
         elif ct == 2:
             if item.get("drmProtected") == 1:
                 logger.warning(f"DRM video skipped: {title}")
                 continue
             content_hash = item.get("contentHashId")
-            if content_hash or item.get("thumbnailUrl"):
+            if content_hash:
                 signed = await get_signed_video_url(
-                    session, token, content_hash, item, title=title, org_id=org_id)
+                    session, token, content_hash, item, title=title,
+                    org_id=org_id, rate_state=rate_state)
                 if signed:
                     all_items.append((title, signed, "video"))
                     continue
@@ -346,7 +300,8 @@ async def download_and_send(bot, m, editable, items, user_id, start_time):
                 await editable.edit(f"⬆️ **Uploading {idx}/{total}**\n📄 `{safe}`")
             except Exception:
                 pass
-            uploaded = await upload_to_telegram(bot, m.chat.id, local, caption=f"**{title}**")
+            uploaded = await upload_to_telegram(bot, m.chat.id, local,
+                                                caption=f"**{title}**")
             ok += 1 if uploaded else 0
             fail += 0 if uploaded else 1
             try:
@@ -356,8 +311,7 @@ async def download_and_send(bot, m, editable, items, user_id, start_time):
         try:
             await editable.edit(
                 f"✅ **Complete!**\n\n📤 Sent: `{ok}`\n❌ Failed: `{fail}`\n"
-                f"⏱️ `{fmt_time(time.time() - start_time)}`\n\n"
-                f"<blockquote>Max size: 2GB (direct upload)</blockquote>")
+                f"⏱️ `{fmt_time(time.time() - start_time)}`")
         except Exception:
             pass
     finally:
@@ -400,24 +354,42 @@ async def process_cpwp(bot, m, user_id):
 
             headers = web_headers(token)
             start_time = time.time()
-            await status(editable, f"Extracting `{course_id}`", 0, 1, start_time, "Fetching root content...")
+            await status(editable, f"Extracting `{course_id}`", 0, 1, start_time,
+                         "Fetching root content...")
 
             all_items = []
+            rate_state = {"consecutive_500": 0, "total_200": 0, "total_500": 0,
+                          "total_skipped": 0}
+
             root = await fetch_root_content(session, headers, course_id)
             if root:
                 logger.info(f"Root content: {len(root)} items")
                 await status(editable, f"Extracting `{course_id}`", 1, 2, start_time,
-                             f"Walking {len(root)} root items (orgId={org_id})...")
-                await walk_content(session, token, course_id, root, "", all_items, org_id=org_id)
+                             f"Walking {len(root)} root items "
+                             f"(rate-limit safe: ~2s/video)...")
+                await walk_content(session, token, course_id, root, "",
+                                   all_items, org_id=org_id, rate_state=rate_state)
+
+            # Summary
+            logger.info(
+                f"[RATE] Total 200: {rate_state['total_200']}, "
+                f"500: {rate_state['total_500']}, "
+                f"skipped: {rate_state['total_skipped']}")
 
             if not all_items:
-                await editable.edit("**No content found ❌**\nCourse empty ya token expired.")
+                await editable.edit(
+                    "**No content found ❌**\n"
+                    f"Rate limit hit — {rate_state['total_500']} videos 500\n"
+                    "Try again after 10 minutes.")
                 return
 
             videos = sum(1 for _, _, k in all_items if k == "video")
             pdfs = sum(1 for _, _, k in all_items if k == "pdf")
             total = len(all_items)
-            extra = "\n⚠️ **No videos found**" if videos == 0 else ""
+            extra = ""
+            if rate_state["total_500"] > 0:
+                extra = (f"\n⚠️ **{rate_state['total_500']} videos rate-limited** "
+                         f"— try later")
 
             choice = await prompt(
                 bot, m, editable,
